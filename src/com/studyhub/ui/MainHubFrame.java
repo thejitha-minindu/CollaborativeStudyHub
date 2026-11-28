@@ -1851,6 +1851,7 @@ public class MainHubFrame extends JFrame {
                 } else {
                     if (card != null) {
                         card.complete("Download failed: " + result.message, ThemeColors.STATUS_DANGER);
+                        card.actionBtn.setEnabled(true);
                     }
                     ToastNotification.show(MainHubFrame.this, "Download Failed", result.message, ToastNotification.Type.ERROR);
                 }
@@ -2259,7 +2260,7 @@ public class MainHubFrame extends JFrame {
             infoPanel.setLayout(new BoxLayout(infoPanel, BoxLayout.Y_AXIS));
             infoPanel.setOpaque(false);
 
-            String sizeStr = (size < 1024) ? size + " B" : String.format("%.1f KB", size / 1024.0);
+            String sizeStr = formatByteSize(size);
             JLabel nameLbl = new JLabel(filename + " (" + sizeStr + ")");
             nameLbl.setFont(ThemeColors.FONT_HEADER);
             nameLbl.setForeground(ThemeColors.TEXT_PRIMARY);
@@ -2327,7 +2328,14 @@ public class MainHubFrame extends JFrame {
         void setProgress(long transferred, long total) {
             int pct = total <= 0 ? 0 : (int) Math.min(100, (transferred * 100) / total);
             progressBar.setValue(pct);
-            progressBar.setString(pct + "%  (" + (transferred / 1024) + " KB / " + Math.max(1, total / 1024) + " KB)");
+            progressBar.setString(pct + "%  (" + formatByteSize(transferred) + " / " + formatByteSize(total) + ")");
+        }
+
+        private String formatByteSize(long bytes) {
+            if (bytes < 1024) return bytes + " B";
+            if (bytes < 1024L * 1024L) return String.format("%.1f KB", bytes / 1024.0);
+            if (bytes < 1024L * 1024L * 1024L) return String.format("%.1f MB", bytes / (1024.0 * 1024.0));
+            return String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
         }
 
         void complete(String message, Color color) {

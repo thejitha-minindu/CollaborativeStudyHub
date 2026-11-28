@@ -47,11 +47,11 @@ public class CryptoIntegrityService {
     }
 
     /**
-     * Computes SHA-256 from an InputStream.
+     * Computes SHA-256 from an InputStream using a 256 KB buffer for large-file throughput.
      */
     public static String computeSha256(InputStream in) throws Exception {
         MessageDigest md = MessageDigest.getInstance(HASH_ALGO);
-        byte[] buffer = new byte[8192];
+        byte[] buffer = new byte[262144];
         int read;
         while ((read = in.read(buffer)) != -1) {
             md.update(buffer, 0, read);

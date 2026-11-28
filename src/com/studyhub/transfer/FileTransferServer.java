@@ -91,7 +91,7 @@ public class FileTransferServer {
         while (running && !serverSocket.isClosed()) {
             try {
                 Socket socket = serverSocket.accept();
-                socket.setSoTimeout(NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
+                socket.setSoTimeout(NetworkConfig.FILE_TRANSFER_TIMEOUT_MS);
                 transferThreadPool.submit(() -> handleTransferSession(socket));
             } catch (Exception e) {
                 if (running) {
@@ -128,7 +128,7 @@ public class FileTransferServer {
 
     private void handleTransferSession(Socket socket) {
         try (socket) {
-            socket.setSoTimeout(NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
+            socket.setSoTimeout(NetworkConfig.FILE_TRANSFER_TIMEOUT_MS);
             InputStream in = socket.getInputStream();
             OutputStream out = socket.getOutputStream();
 
@@ -178,99 +178,105 @@ public class FileTransferServer {
         SafeRoomRegistry.UserSession session = registry.getSessionByToken(sessionToken);
         String uploader = (session != null) ? session.getUsername() : "Anonymous";
 
-        // Open temporary FileChannel
-        File tempFile = File.createTempFile("studyhub_upload_", ".tmp");
-        tempFile.deleteOnExit();
-
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        ByteBuffer buffer = ByteBuffer.allocate(NetworkConfig.FILE_CHUNK_SIZE);
-
-        long totalBytesRead = 0;
-        int chunkCount = 0;
-
-        try (java.nio.channels.FileChannel fileChannel = java.nio.channels.FileChannel.open(tempFile.toPath(),
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-
-            byte[] byteBuf = new byte[NetworkConfig.FILE_CHUNK_SIZE];
-
-            while (totalBytesRead < fileSize) {
-                int toRead = (int) Math.min(byteBuf.length, fileSize - totalBytesRead);
-                int read = in.read(byteBuf, 0, toRead);
-                if (read == -1) {
-                    break;
-                }
-
-                // If tamper simulation requested, flip bits in memory on the first chunk!
-                if (simulateTamper && chunkCount == 0 && read > 0) {
-                    byteBuf[0] ^= 0xFF; // Invert first byte
-                }
-
-                digest.update(byteBuf, 0, read);
-
-                // Transfer from heap to FileChannel via ByteBuffer
-                buffer.clear();
-                buffer.put(byteBuf, 0, read);
-                buffer.flip();
-                while (buffer.hasRemaining()) fileChannel.write(buffer);
-
-                totalBytesRead += read;
-                chunkCount++;
-            }
-        }
-
-        String actualSha256 = CryptoIntegrityService.bytesToHex(digest.digest()).toLowerCase();
-
-        telemetrySink.accept(new PacketLogEvent(
-            PacketLogEvent.Module.TCP_FILECHANNEL,
-            PacketLogEvent.Direction.RX,
-            "FileChannel Upload Completed",
-            "File: " + originalFilename + " (" + totalBytesRead + " bytes, " + chunkCount + " chunks) | SimTamper=" + simulateTamper,
-            "Expected: " + expectedSha256 + " | Actual: " + actualSha256
-        ));
-
-        // Integrity verification step
-        if (totalBytesRead != fileSize || !expectedSha256.equalsIgnoreCase(actualSha256)) {
-            tempFile.delete();
-            writer.println(ProtocolConstants.RESP_UPLOAD_TAMPERED + ProtocolConstants.DELIMITER + expectedSha256 + ProtocolConstants.DELIMITER + actualSha256);
-
-            telemetrySink.accept(new PacketLogEvent(
-                PacketLogEvent.Module.TLS_SECURITY,
-                PacketLogEvent.Direction.INTERNAL,
-                "TAMPER DETECTED",
-                "Integrity violation detected! Expected: " + expectedSha256 + " but computed: " + actualSha256 + " -> Corrupt file rejected!"
-            ));
-            return;
-        }
-
-        // Integrity Verified: Save to target destination (never clobber an existing name)
+        // Stage the temp file directly inside roomDir so Files.move is an instant same-volume rename
         File roomDir = new File(NetworkConfig.SHARED_STORAGE_DIR, sanitizeRoomDir(room));
         if (!roomDir.exists()) {
             roomDir.mkdirs();
         }
-        File destFile = FileNameUtils.uniqueFile(roomDir, originalFilename);
-        Files.move(tempFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        File tempFile = File.createTempFile("studyhub_upload_", ".tmp", roomDir);
+        java.nio.file.Path pendingUpload = tempFile.toPath();
 
-        String fileId = UUID.randomUUID().toString();
-        String timestamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-        SharedFileRecord record = new SharedFileRecord(fileId, room, originalFilename, destFile.getName(),
-            fileSize, actualSha256, uploader, timestamp);
-        registry.addFileRecord(record);
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            ByteBuffer buffer = ByteBuffer.allocate(NetworkConfig.FILE_CHUNK_SIZE);
 
-        writer.println(ProtocolConstants.RESP_UPLOAD_OK + ProtocolConstants.DELIMITER + actualSha256
-            + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(destFile.getName())
-            + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(timestamp));
+            long totalBytesRead = 0;
+            int chunkCount = 0;
 
-        // Notify all clients in the room via NIO Chat Server (and journal the transcript)
-        if (chatServer != null) {
-            chatServer.broadcastFileAdded(room, originalFilename, fileSize, uploader, actualSha256);
+            try (java.nio.channels.FileChannel fileChannel = java.nio.channels.FileChannel.open(pendingUpload,
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+
+                byte[] byteBuf = new byte[NetworkConfig.FILE_CHUNK_SIZE];
+
+                while (totalBytesRead < fileSize) {
+                    int toRead = (int) Math.min(byteBuf.length, fileSize - totalBytesRead);
+                    int read = in.read(byteBuf, 0, toRead);
+                    if (read == -1) {
+                        break;
+                    }
+
+                    // If tamper simulation requested, flip bits in memory on the first chunk!
+                    if (simulateTamper && chunkCount == 0 && read > 0) {
+                        byteBuf[0] ^= 0xFF; // Invert first byte
+                    }
+
+                    digest.update(byteBuf, 0, read);
+
+                    // Transfer from heap to FileChannel via ByteBuffer
+                    buffer.clear();
+                    buffer.put(byteBuf, 0, read);
+                    buffer.flip();
+                    while (buffer.hasRemaining()) fileChannel.write(buffer);
+
+                    totalBytesRead += read;
+                    chunkCount++;
+                }
+            }
+
+            String actualSha256 = CryptoIntegrityService.bytesToHex(digest.digest()).toLowerCase();
+
+            telemetrySink.accept(new PacketLogEvent(
+                PacketLogEvent.Module.TCP_FILECHANNEL,
+                PacketLogEvent.Direction.RX,
+                "FileChannel Upload Completed",
+                "File: " + originalFilename + " (" + totalBytesRead + " bytes, " + chunkCount + " chunks) | SimTamper=" + simulateTamper,
+                "Expected: " + expectedSha256 + " | Actual: " + actualSha256
+            ));
+
+            // Integrity verification step
+            if (totalBytesRead != fileSize || !expectedSha256.equalsIgnoreCase(actualSha256)) {
+                writer.println(ProtocolConstants.RESP_UPLOAD_TAMPERED + ProtocolConstants.DELIMITER + expectedSha256 + ProtocolConstants.DELIMITER + actualSha256);
+
+                telemetrySink.accept(new PacketLogEvent(
+                    PacketLogEvent.Module.TLS_SECURITY,
+                    PacketLogEvent.Direction.INTERNAL,
+                    "TAMPER DETECTED",
+                    "Integrity violation detected! Expected: " + expectedSha256 + " but computed: " + actualSha256 + " -> Corrupt file rejected!"
+                ));
+                return;
+            }
+
+            // Integrity Verified: Atomic rename inside roomDir (never clobber an existing name)
+            File destFile = FileNameUtils.uniqueFile(roomDir, originalFilename);
+            Files.move(pendingUpload, destFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            pendingUpload = null;
+
+            String fileId = UUID.randomUUID().toString();
+            String timestamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+            SharedFileRecord record = new SharedFileRecord(fileId, room, originalFilename, destFile.getName(),
+                fileSize, actualSha256, uploader, timestamp);
+            registry.addFileRecord(record);
+
+            writer.println(ProtocolConstants.RESP_UPLOAD_OK + ProtocolConstants.DELIMITER + actualSha256
+                + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(destFile.getName())
+                + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(timestamp));
+
+            // Notify all clients in the room via NIO Chat Server (and journal the transcript)
+            if (chatServer != null) {
+                chatServer.broadcastFileAdded(room, originalFilename, fileSize, uploader, actualSha256);
+            }
+
+            telemetrySink.accept(new PacketLogEvent(
+                PacketLogEvent.Module.TCP_FILECHANNEL,
+                PacketLogEvent.Direction.INTERNAL,
+                "Vault Index Updated",
+                "Recorded " + destFile.getName() + " (" + originalFilename + ") for " + room + " in data/vault_index.db"
+            ));
+        } finally {
+            if (pendingUpload != null) {
+                try { Files.deleteIfExists(pendingUpload); } catch (IOException ignored) {}
+            }
         }
-
-        telemetrySink.accept(new PacketLogEvent(
-            PacketLogEvent.Module.TCP_FILECHANNEL,
-            PacketLogEvent.Direction.INTERNAL,
-            "Vault Index Updated",
-            "Recorded " + destFile.getName() + " (" + originalFilename + ") for " + room + " in data/vault_index.db"
-        ));
     }
 
     private void handleDownload(String[] parts, OutputStream out, PrintWriter writer) throws Exception {
@@ -304,24 +310,32 @@ public class FileTransferServer {
         }
 
         long fileSize = targetFile.length();
-        String sha256;
-        try (InputStream source = Files.newInputStream(targetFile.toPath())) { sha256 = CryptoIntegrityService.computeSha256(source); }
+        // Reuse the verified vault SHA-256 when size matches so multi-GB downloads start immediately
+        String sha256 = (known != null && known.getFileSize() == fileSize
+            && known.getSha256() != null && known.getSha256().matches("[a-fA-F0-9]{64}"))
+            ? known.getSha256().toLowerCase()
+            : null;
+        if (sha256 == null) {
+            try (InputStream source = Files.newInputStream(targetFile.toPath())) {
+                sha256 = CryptoIntegrityService.computeSha256(source);
+            }
+        }
 
         // Send confirmation header
         writer.println(ProtocolConstants.RESP_DOWNLOAD_OK + ProtocolConstants.DELIMITER + fileSize + ProtocolConstants.DELIMITER + sha256);
         writer.flush();
 
-        // Stream file using FileChannel & ByteBuffer
+        // Stream file using FileChannel & ByteBuffer without per-chunk array allocation
         try (java.nio.channels.FileChannel fileChannel = java.nio.channels.FileChannel.open(targetFile.toPath(), StandardOpenOption.READ)) {
             ByteBuffer buffer = ByteBuffer.allocate(NetworkConfig.FILE_CHUNK_SIZE);
+            byte[] backing = buffer.array();
             long totalRead = 0;
 
             while (fileChannel.read(buffer) > 0) {
                 buffer.flip();
-                byte[] chunk = new byte[buffer.remaining()];
-                buffer.get(chunk);
-                out.write(chunk);
-                totalRead += chunk.length;
+                int len = buffer.remaining();
+                out.write(backing, 0, len);
+                totalRead += len;
                 buffer.clear();
             }
             out.flush();

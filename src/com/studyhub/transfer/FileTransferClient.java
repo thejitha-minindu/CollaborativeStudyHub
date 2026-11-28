@@ -116,7 +116,7 @@ public class FileTransferClient {
 
         try (Socket socket = new Socket()) {
             socket.connect(new java.net.InetSocketAddress(host, port), NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
-            socket.setSoTimeout(NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
+            socket.setSoTimeout(NetworkConfig.FILE_TRANSFER_TIMEOUT_MS);
             OutputStream out = socket.getOutputStream();
             InputStream in = socket.getInputStream();
 
@@ -143,23 +143,29 @@ public class FileTransferClient {
             ));
 
             long sent = 0;
+            long lastReportNs = 0L;
             if (listener != null) {
                 listener.onProgress(0L, fileSize);
+                lastReportNs = System.nanoTime();
             }
 
-            // Stream file bytes using FileChannel and ByteBuffer
+            // Stream file bytes using FileChannel and ByteBuffer without per-chunk array allocations
             try (FileChannel fileChannel = FileChannel.open(file.toPath(), StandardOpenOption.READ)) {
                 ByteBuffer buffer = ByteBuffer.allocate(NetworkConfig.FILE_CHUNK_SIZE);
+                byte[] backing = buffer.array();
                 while (fileChannel.read(buffer) > 0) {
                     buffer.flip();
-                    byte[] chunk = new byte[buffer.remaining()];
-                    buffer.get(chunk);
-                    out.write(chunk);
+                    int len = buffer.remaining();
+                    out.write(backing, 0, len);
                     buffer.clear();
 
-                    sent += chunk.length;
+                    sent += len;
                     if (listener != null) {
-                        listener.onProgress(sent, fileSize);
+                        long now = System.nanoTime();
+                        if (sent >= fileSize || now - lastReportNs >= 100_000_000L) {
+                            listener.onProgress(sent, fileSize);
+                            lastReportNs = now;
+                        }
                     }
                 }
                 out.flush();
@@ -250,7 +256,7 @@ public class FileTransferClient {
         java.nio.file.Path pendingDownload = null;
         try (Socket socket = new Socket()) {
             socket.connect(new java.net.InetSocketAddress(host, port), NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
-            socket.setSoTimeout(NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
+            socket.setSoTimeout(NetworkConfig.FILE_TRANSFER_TIMEOUT_MS);
             OutputStream out = socket.getOutputStream();
             InputStream in = socket.getInputStream();
 
@@ -281,8 +287,10 @@ public class FileTransferClient {
             ByteBuffer buffer = ByteBuffer.allocate(NetworkConfig.FILE_CHUNK_SIZE);
 
             long totalBytesRead = 0;
+            long lastReportNs = 0L;
             if (listener != null) {
                 listener.onProgress(0L, fileSize);
+                lastReportNs = System.nanoTime();
             }
 
             try (FileChannel fileChannel = FileChannel.open(tempFile.toPath(),
@@ -303,7 +311,11 @@ public class FileTransferClient {
 
                     totalBytesRead += read;
                     if (listener != null) {
-                        listener.onProgress(totalBytesRead, fileSize);
+                        long now = System.nanoTime();
+                        if (totalBytesRead >= fileSize || now - lastReportNs >= 100_000_000L) {
+                            listener.onProgress(totalBytesRead, fileSize);
+                            lastReportNs = now;
+                        }
                     }
                 }
             }

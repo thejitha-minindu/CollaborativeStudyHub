@@ -22,7 +22,7 @@ public final class NetworkConfig {
 
     // Buffer & Chunk Sizes
     public static final int NIO_BUFFER_CAPACITY = 8192;
-    public static final int FILE_CHUNK_SIZE = 16384; // 16 KB chunk for FileChannel
+    public static final int FILE_CHUNK_SIZE = 262144; // 256 KB chunk for high-throughput FileChannel I/O
 
     // Intervals & Timeouts (milliseconds)
     public static final int UDP_BEACON_INTERVAL_MS = 3000;
@@ -31,6 +31,7 @@ public final class NetworkConfig {
     public static final int HTTP_CONNECT_TIMEOUT_MS = 3000;
     public static final int HTTP_READ_TIMEOUT_MS = 3000;
     public static final int TCP_SOCKET_TIMEOUT_MS = 10000;
+    public static final int FILE_TRANSFER_TIMEOUT_MS = 120000; // 120s idle read timeout for multi-GB transfers
 
     // Security & Keystore Constants
     public static final String KEYSTORE_PATH = "certs/studyhub_keystore.p12";
