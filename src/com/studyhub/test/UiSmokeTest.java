@@ -45,7 +45,7 @@ public final class UiSmokeTest {
                     welcome.dispose();
                     LoginDiscoveryDialog.SessionData session = new LoginDiscoveryDialog.SessionData();
                     session.host = "192.0.2.1"; session.nioPort = 9000; session.pulsePort = 9877;
-                    session.tlsPort = 9443; session.filePort = 9005; session.username = "alex"; session.displayName = "Alex Morgan";
+                    session.tlsPort = 9443; session.filePort = com.studyhub.common.NetworkConfig.FILE_TRANSFER_PORT; session.username = "alex"; session.displayName = "Alex Morgan";
                     session.role = "STUDENT"; session.workspaceName = "CS Networking"; session.hosting = true;
                     session.sessionToken = "ui-rendering"; session.certificateDetails = new com.studyhub.security.TlsAuthClient.CertificateDetails();
                     inspector = new NetworkInspectorPanel(); workspace = new MainHubFrame(session, inspector); workspace.setVisible(true);
