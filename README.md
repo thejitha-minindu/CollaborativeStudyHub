@@ -46,6 +46,8 @@ This is **host-managed workspace encryption**, not independently verified end-to
 | `downloads/<username>/` | Client downloads with integrity verification and duplicate-safe filenames |
 | `~/.studyhub/known_hosts.properties` | Client TOFU certificate pins |
 
+To clear a workspace, stop the host and run **`reset_workspace.bat`**. It offers: chat messages only; messages and shared files; everything (accounts, rooms and pins too, so the default rooms and built-in accounts return); or your `downloads/` copies only. It asks you to type `YES`, refuses while a StudyHub server is running, and never touches `certs/`.
+
 Keep the host's `certs/`, `data/`, and `shared_storage/` together when backing up a workspace. Runtime data, keys, downloads, logs, and compiled classes are ignored by Git.
 
 ## Developer and evaluation mode
