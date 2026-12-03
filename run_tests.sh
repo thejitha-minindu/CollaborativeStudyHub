@@ -14,6 +14,9 @@ mkdir -p -- "$WORKSPACE/build"
 cd -- "$WORKSPACE"
 
 echo
+echo "=== Discovery grouping tests (offline) ==="
+java -cp "$CLASSES" com.studyhub.test.DiscoveryGroupingTest
+echo
 echo "=== Integration tests (workspace: build/test-workspace) ==="
 java -cp "$CLASSES" com.studyhub.test.VerifyIntegrationTest
 echo

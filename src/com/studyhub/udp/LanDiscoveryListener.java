@@ -10,8 +10,8 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /**
@@ -50,7 +50,6 @@ public class LanDiscoveryListener {
 
     private final Consumer<PacketLogEvent> telemetrySink;
     private final Consumer<List<DiscoveredHub>> discoveryCallback;
-    private final Map<String, DiscoveredHub> hubsByKey = new ConcurrentHashMap<>();
 
     private DatagramSocket socket;
     private Thread listenerThread;
@@ -135,9 +134,20 @@ public class LanDiscoveryListener {
         }
     }
 
+    /** One server process, possibly heard through several of its network adapters. */
+    private static final class HostEntry {
+        String hubName;
+        int tlsPort, nioPort, filePort, pulsePort, activeUsers;
+        final Map<String, Long> addresses = new LinkedHashMap<>(); // source IPv4 -> last heard
+        String chosen;
+    }
+
+    private static final long STALE_MS = 12000;
+    private final Map<String, HostEntry> hosts = new LinkedHashMap<>(); // guarded by itself
+
     private void parseBeacon(String raw, String senderIp) {
         String[] parts = raw.split(ProtocolConstants.DELIMITER_REGEX);
-        // Format: BEACON|<seqNum>|<hubName>|<tlsPort>|<nioPort>|<filePort>|<pulsePort>|<activeUsers>
+        // Format: BEACON|<seq>|<hubName>|<tls>|<nio>|<file>|<pulse>|<activeUsers>[|<advertisedIp>[|<hostId>]]
         if (parts.length >= 8 && ProtocolConstants.UDP_BEACON_HEADER.equals(parts[0])) {
             try {
                 String hubName = parts[2];
@@ -155,26 +165,103 @@ public class LanDiscoveryListener {
                     && parts[8].matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")) {
                     senderIp = parts[8];
                 }
-                String key = senderIp + ":" + hubName;
-                DiscoveredHub hub = new DiscoveredHub(hubName, senderIp, tlsPort, nioPort, filePort, pulsePort, activeUsers);
-                hubsByKey.put(key, hub);
+                // Group by the host's ID when it sends one, so a server reached through two Wi-Fi
+                // adapters and a VPN is ONE workspace card. Older hosts fall back to IP + name.
+                boolean hasHostId = parts.length >= 10 && parts[9].matches("[0-9a-f]{8,32}");
+                String key = hasHostId ? "id:" + parts[9] : senderIp + ":" + hubName;
 
-                discoveryCallback.accept(new ArrayList<>(hubsByKey.values()));
+                synchronized (hosts) {
+                    HostEntry entry = hosts.computeIfAbsent(key, k -> new HostEntry());
+                    entry.hubName = hubName;
+                    entry.tlsPort = tlsPort; entry.nioPort = nioPort; entry.filePort = filePort; entry.pulsePort = pulsePort;
+                    entry.activeUsers = activeUsers;
+                    entry.addresses.put(senderIp, System.currentTimeMillis());
+                    entry.chosen = bestAddress(entry);
+                }
+                discoveryCallback.accept(getDiscoveredHubs());
 
             } catch (NumberFormatException ignored) {}
         }
     }
 
+    /**
+     * Which of a host's addresses to connect to: this machine's own preferred address when the
+     * host is local; otherwise one on the same subnet as us (reachable over the Wi-Fi), then any
+     * private address, then the rest (e.g. a VPN default route). Keeps the current choice on ties
+     * so the card does not flip between equally good addresses.
+     */
+    private String bestAddress(HostEntry entry) {
+        String preferredLocal = cachedPreferredAddress();
+        String best = null;
+        int bestScore = Integer.MAX_VALUE;
+        for (String ip : entry.addresses.keySet()) {
+            int score = addressScore(ip, preferredLocal);
+            boolean better = score < bestScore
+                || (score == bestScore && ip.equals(entry.chosen))
+                || (score == bestScore && best != null && !best.equals(entry.chosen) && ip.compareTo(best) < 0);
+            if (better) { best = ip; bestScore = score; }
+        }
+        return best;
+    }
+
+    private int addressScore(String ip, String preferredLocal) {
+        if (ip.equals(preferredLocal)) return 0;
+        if (cachedOnLocalSubnet(ip)) return 1;
+        try {
+            if (java.net.InetAddress.getByName(ip).isSiteLocalAddress()) return 2;
+        } catch (Exception ignored) { /* fall through */ }
+        return 3;
+    }
+
+    // Adapter enumeration is comparatively slow; beacons arrive several times a second.
+    private volatile List<com.studyhub.common.LanAddresses.Adapter> adapterCache = List.of();
+    private volatile String preferredCache = "";
+    private volatile long adapterCacheTime;
+
+    private void refreshAdapterCache() {
+        long now = System.currentTimeMillis();
+        if (now - adapterCacheTime < 5000) return;
+        adapterCache = com.studyhub.common.LanAddresses.active();
+        preferredCache = adapterCache.isEmpty() ? "" : adapterCache.get(0).address().getHostAddress();
+        adapterCacheTime = now;
+    }
+
+    private String cachedPreferredAddress() { refreshAdapterCache(); return preferredCache; }
+
+    private boolean cachedOnLocalSubnet(String ip) {
+        refreshAdapterCache();
+        for (com.studyhub.common.LanAddresses.Adapter adapter : adapterCache) if (adapter.contains(ip)) return true;
+        return false;
+    }
+
     private void purgeStaleHubs() {
         long now = System.currentTimeMillis();
-        boolean removed = hubsByKey.entrySet().removeIf(entry -> now - entry.getValue().lastSeenTimestamp > 12000);
-        if (removed) {
-            discoveryCallback.accept(new ArrayList<>(hubsByKey.values()));
+        boolean changed = false;
+        synchronized (hosts) {
+            for (java.util.Iterator<HostEntry> it = hosts.values().iterator(); it.hasNext(); ) {
+                HostEntry entry = it.next();
+                if (entry.addresses.values().removeIf(seen -> now - seen > STALE_MS)) {
+                    changed = true;
+                    if (entry.addresses.isEmpty()) it.remove();
+                    else entry.chosen = bestAddress(entry);
+                }
+            }
+        }
+        if (changed) {
+            discoveryCallback.accept(getDiscoveredHubs());
         }
     }
 
     public List<DiscoveredHub> getDiscoveredHubs() {
-        return new ArrayList<>(hubsByKey.values());
+        List<DiscoveredHub> result = new ArrayList<>();
+        synchronized (hosts) {
+            for (HostEntry entry : hosts.values()) {
+                if (entry.chosen == null) continue;
+                result.add(new DiscoveredHub(entry.hubName, entry.chosen, entry.tlsPort, entry.nioPort,
+                    entry.filePort, entry.pulsePort, entry.activeUsers));
+            }
+        }
+        return result;
     }
 
     public void stop() {

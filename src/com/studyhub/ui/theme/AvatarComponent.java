@@ -111,7 +111,7 @@ public class AvatarComponent extends JComponent {
 
     private String extractInitials(String name) {
         if (name == null || name.isEmpty()) return "?";
-        String[] words = name.trim().split("\s+");
+        String[] words = name.trim().split("\\s+");
         if (words.length >= 2 && !words[0].isEmpty() && !words[1].isEmpty()) {
             return (words[0].substring(0, 1) + words[1].substring(0, 1)).toUpperCase();
         }

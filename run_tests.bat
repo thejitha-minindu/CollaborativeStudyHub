@@ -25,6 +25,10 @@ mkdir "%WORKSPACE%\build"
 
 pushd "%WORKSPACE%"
 echo.
+echo === Discovery grouping tests (offline) ===
+"%JAVA_CMD%" -cp "%CLASSES%" com.studyhub.test.DiscoveryGroupingTest
+if errorlevel 1 goto failed
+echo.
 echo === Integration tests (workspace: build\test-workspace) ===
 "%JAVA_CMD%" -cp "%CLASSES%" com.studyhub.test.VerifyIntegrationTest
 if errorlevel 1 goto failed

@@ -98,10 +98,17 @@ public class LanDiscoveryBroadcaster {
         }
     }
 
+    /**
+     * Random per-process host ID, appended as a 10th beacon field. A multi-homed host (two Wi-Fi
+     * adapters, a VPN as default route...) is heard from several source addresses; listeners use
+     * this ID to show it as ONE workspace. Older listeners simply ignore the extra field.
+     */
+    private final String hostId = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+
     private String beacon(long seq, int users, String ip) {
-        return String.format("%s|%d|%s|%d|%d|%d|%d|%d|%s", ProtocolConstants.UDP_BEACON_HEADER,
+        return String.format("%s|%d|%s|%d|%d|%d|%d|%d|%s|%s", ProtocolConstants.UDP_BEACON_HEADER,
             seq, hubName.replace('|', ' ').replace('\n', ' ').replace('\r', ' '), NetworkConfig.TLS_AUTH_PORT,
-            NetworkConfig.NIO_CHAT_PORT, NetworkConfig.FILE_TRANSFER_PORT, NetworkConfig.UDP_PULSE_PORT, users, ip);
+            NetworkConfig.NIO_CHAT_PORT, NetworkConfig.FILE_TRANSFER_PORT, NetworkConfig.UDP_PULSE_PORT, users, ip, hostId);
     }
 
     private void sendBeacon(DatagramSocket sender, InetAddress destination, long seq, int users, String ip) throws Exception {
