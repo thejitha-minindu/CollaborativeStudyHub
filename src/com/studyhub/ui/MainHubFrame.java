@@ -1307,6 +1307,7 @@ public class MainHubFrame extends JFrame {
                             // History is replayed before the member list arrives, so cards drawn
                             // earlier still show raw usernames; update them now.
                             for (MessageCard card : messageCards) card.refreshIdentity();
+                            for (Component c : chatFeedPanel.getComponents()) if (c instanceof FileShareRow row) row.refreshIdentity();
                         }
                     }
                     break;
@@ -1324,6 +1325,14 @@ public class MainHubFrame extends JFrame {
                         renderLinkPreviewCard(parts[2], parts[3], parts[4], parts[5]);
                     }
                     break;
+
+                case ProtocolConstants.EVT_FILE_REMOVED: {
+                    // FILE_REMOVED|<room>|<escaped filename>|<deletedBy>
+                    if (parts.length >= 4 && parts[1].equalsIgnoreCase(currentRoom)) {
+                        onFileRemoved(parts[1], DataPersistenceManager.decodeField(parts[2]), parts[3]);
+                    }
+                    break;
+                }
 
                 case ProtocolConstants.EVT_FILE_ADDED: {
                     // FILE_ADDED|<room>|<filename>|<size>|<uploader>|<sha256>
@@ -1345,12 +1354,12 @@ public class MainHubFrame extends JFrame {
                             if (own != null) {
                                 own.showFileDetails(uploader, sha256); // one card per file
                             } else {
-                                renderFileVaultCard(room, filename, size, uploader, sha256);
+                                renderFileVaultCard(room, filename, size, uploader, sha256, nowTime());
                             }
                         }
                         if (!uploader.equalsIgnoreCase(session.username)) {
                             ToastNotification.show(MainHubFrame.this, "New File Shared",
-                                filename + " in " + room + " by " + uploader, ToastNotification.Type.SUCCESS);
+                                filename + " in " + room + " by " + displayNameFor(uploader), ToastNotification.Type.SUCCESS);
                             Toolkit.getDefaultToolkit().beep();
                         }
                     }
@@ -1434,6 +1443,7 @@ public class MainHubFrame extends JFrame {
                         profileNameLabel.setText(session.displayName);
                         if (profileAvatar != null) profileAvatar.setIdentity(session.username, session.displayName);
                         for (MessageCard card : messageCards) card.refreshIdentity();
+                        for (Component c : chatFeedPanel.getComponents()) if (c instanceof FileShareRow row) row.refreshIdentity();
                         ToastNotification.show(this, "Profile updated", "Your display name has been saved.", ToastNotification.Type.SUCCESS);
                     }
                     break;
@@ -1497,8 +1507,13 @@ public class MainHubFrame extends JFrame {
                     DataPersistenceManager.decodeField(f[0]),
                     Long.parseLong(f[1]),
                     DataPersistenceManager.decodeField(f[2]),
-                    DataPersistenceManager.decodeField(f[3]));
+                    DataPersistenceManager.decodeField(f[3]),
+                    entry.getTimestamp());
             }
+
+        } else if (ProtocolConstants.HIST_FILE_REMOVED.equalsIgnoreCase(entry.getKind())) {
+            // History is append-only: a later "removed" entry hides the earlier file card.
+            onFileRemoved(currentRoom, DataPersistenceManager.decodeField(entry.getPayload()), entry.getSender());
         }
     }
 
@@ -1874,8 +1889,10 @@ public class MainHubFrame extends JFrame {
             final TransferCard[] holder = new TransferCard[1];
             final String key = fileKey(uploadRoom, FileNameUtils.sanitizeName(file.getName()));
             runOnEdt(() -> {
-                holder[0] = new TransferCard(file.getName(), file.length(), true);
-                appendCard(holder[0]);
+                // Use the same sanitized name the server stores, so later Delete requests match.
+                holder[0] = new TransferCard(FileNameUtils.sanitizeName(file.getName()), file.length(), true);
+                holder[0].setOwnership(uploadRoom, session.username);
+                appendFileRow(session.username, nowTime(), holder[0]);
                 // The server also announces our own upload (FILE_ADDED); that announcement
                 // updates this card instead of adding a second one for the same file.
                 pendingUploadCards.put(key, holder[0]);
@@ -2378,7 +2395,117 @@ public class MainHubFrame extends JFrame {
         return room.toLowerCase(java.util.Locale.ROOT) + "\n" + filename;
     }
 
-    private void renderFileVaultCard(String room, String filename, long size, String uploader, String sha256) {
+    /**
+     * A shared file shown like a chat message: avatar, name, (you) and time on top, the file
+     * card underneath. Gives consecutive files the same breathing room as messages and says who
+     * shared each one.
+     */
+    private class FileShareRow extends JPanel {
+        private static final long serialVersionUID = 1L;
+        final TransferCard card;
+        private final String uploader;
+        private final JLabel nameLbl = new JLabel();
+        private final AvatarComponent avatar;
+
+        FileShareRow(String uploader, String time, TransferCard card) {
+            this.card = card;
+            this.uploader = uploader;
+            setLayout(new BorderLayout(12, 4));
+            setBackground(ThemeColors.BG_CHAT);
+            setBorder(BorderFactory.createEmptyBorder(8, 8, 6, 8));
+
+            avatar = new AvatarComponent(uploader, 38, null, false);
+            JPanel avatarBox = new JPanel(new BorderLayout());
+            avatarBox.setOpaque(false);
+            avatarBox.add(avatar, BorderLayout.NORTH);
+            add(avatarBox, BorderLayout.WEST);
+
+            boolean mine = uploader.equalsIgnoreCase(session.username);
+            JPanel metaRow = new JPanel();
+            metaRow.setLayout(new BoxLayout(metaRow, BoxLayout.X_AXIS));
+            metaRow.setOpaque(false);
+            metaRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+            nameLbl.setFont(ThemeColors.FONT_BOLD);
+            nameLbl.setForeground(mine ? ThemeColors.ACCENT_PRIMARY : ThemeColors.TEXT_PRIMARY);
+            metaRow.add(nameLbl);
+            if (mine) {
+                JLabel you = new JLabel(" (you)");
+                you.setFont(ThemeColors.FONT_MUTED);
+                you.setForeground(ThemeColors.TEXT_MUTED);
+                metaRow.add(you);
+            }
+            JLabel timeLbl = new JLabel(time == null ? "" : time);
+            timeLbl.setFont(ThemeColors.FONT_MUTED);
+            timeLbl.setForeground(ThemeColors.TEXT_MUTED);
+            metaRow.add(Box.createHorizontalStrut(8));
+            metaRow.add(timeLbl);
+            metaRow.add(Box.createHorizontalGlue());
+            metaRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, metaRow.getPreferredSize().height));
+
+            JPanel content = new JPanel();
+            content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+            content.setOpaque(false);
+            card.setAlignmentX(Component.LEFT_ALIGNMENT);
+            Component gap = Box.createVerticalStrut(6);
+            ((JComponent) gap).setAlignmentX(Component.LEFT_ALIGNMENT);
+            content.add(metaRow);
+            content.add(gap);
+            content.add(card);
+            add(content, BorderLayout.CENTER);
+            refreshIdentity();
+        }
+
+        void refreshIdentity() {
+            String display = displayNameFor(uploader);
+            nameLbl.setText(display);
+            avatar.setIdentity(uploader, display);
+        }
+
+        @Override
+        public Dimension getMaximumSize() {
+            return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+        }
+    }
+
+    private void appendFileRow(String uploader, String time, TransferCard card) {
+        appendCard(new FileShareRow(uploader, time, card));
+        lastSender = uploader; // a following message from the same person continues under it
+    }
+
+    private static String nowTime() {
+        return java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"));
+    }
+
+    private void confirmDeleteFile(TransferCard card) {
+        int choice = JOptionPane.showConfirmDialog(this,
+            "Delete \"" + card.filename + "\" for everyone in " + card.room + "?\n"
+                + "It is removed from the room and the vault. This can't be undone.\n"
+                + "(Copies people already downloaded stay on their computers.)",
+            "Delete file", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice != JOptionPane.YES_OPTION) return;
+        card.markDeleting();
+        sendNioFrame(ProtocolConstants.CMD_DELETE_FILE + ProtocolConstants.DELIMITER + card.room
+            + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(card.filename));
+    }
+
+    /** A file was deleted (live FILE_REMOVED or replayed history): drop its row and vault entry. */
+    private void onFileRemoved(String room, String filename, String deletedBy) {
+        for (Component c : chatFeedPanel.getComponents()) {
+            if (c instanceof FileShareRow row && row.card.filename.equalsIgnoreCase(filename)) {
+                chatFeedPanel.remove(row);
+            }
+        }
+        allRoomFiles.removeIf(r -> r.getFilename().equalsIgnoreCase(filename));
+        refreshVaultModel();
+        uploadedLocalFiles.remove(fileKey(room, filename));
+        pendingUploadCards.remove(fileKey(room, filename));
+        String who = deletedBy.equalsIgnoreCase(session.username) ? "You" : displayNameFor(deletedBy);
+        renderSystemNotice(who + " deleted " + filename);
+        chatFeedPanel.revalidate();
+        chatFeedPanel.repaint();
+    }
+
+    private void renderFileVaultCard(String room, String filename, long size, String uploader, String sha256, String time) {
         TransferCard card = new TransferCard(filename, size, false);
         card.showFileDetails(uploader, sha256);
         card.enableDownload(() -> downloadFile(room, filename, card));
@@ -2392,7 +2519,8 @@ public class MainHubFrame extends JFrame {
         } else if (local.exists()) {
             card.enableOpenActions(local);
         }
-        appendCard(card);
+        card.setOwnership(room, uploader);
+        appendFileRow(uploader, time, card);
     }
 
     private void renderSystemNotice(String text) {
@@ -2432,7 +2560,9 @@ public class MainHubFrame extends JFrame {
 
     /** Adds a card just above the bottom glue so cards keep their natural height. */
     private void appendCard(JComponent card) {
-        if (card instanceof MessageCard || card instanceof TransferCard) chatFeedPanel.remove(emptyRoom);
+        if (card instanceof MessageCard || card instanceof TransferCard || card instanceof FileShareRow) {
+            chatFeedPanel.remove(emptyRoom);
+        }
         chatFeedPanel.remove(chatFiller);
         chatFeedPanel.add(card);
         if (chatFeedPanel.getComponentCount() == 0) {
@@ -2472,16 +2602,22 @@ public class MainHubFrame extends JFrame {
         private final JProgressBar progressBar = new JProgressBar(0, 100);
         private final JButton actionBtn = new JButton("Download");
         private final JButton openBtn = new JButton("Open File");
+        private final JButton deleteBtn = new JButton("Delete");
         private File localFile;
+        final String filename;
+        private String room;
+        private String uploader;
+        private boolean uploading;
+        private boolean deleteWired;
 
         TransferCard(String filename, long size, boolean upload) {
             super(10, ThemeColors.BG_CARD, ThemeColors.STATUS_ONLINE, 1);
+            this.filename = filename;
+            this.uploading = upload;
             setLayout(new BorderLayout(12, 0));
             setMaximumSize(new Dimension(Integer.MAX_VALUE, 92));
-            setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createEmptyBorder(4, 50, 4, 16),
-                BorderFactory.createEmptyBorder(8, 14, 8, 14)
-            ));
+            // Outer spacing now comes from the FileShareRow that holds this card.
+            setBorder(BorderFactory.createEmptyBorder(8, 14, 8, 14));
 
             JLabel iconLbl = new JLabel(new VectorIcon(VectorIcon.Kind.FILE, 28, ThemeColors.TEXT_MUTED));
             iconLbl.setFont(new Font("Dialog", Font.PLAIN, 28));
@@ -2533,6 +2669,21 @@ public class MainHubFrame extends JFrame {
             openBtn.setPreferredSize(new Dimension(96, 30));
             openBtn.setVisible(false);
 
+            // Quiet text button; only the uploader or a moderator sees it (see setOwnership).
+            deleteBtn.setFont(ThemeColors.FONT_MUTED);
+            deleteBtn.setForeground(ThemeColors.TEXT_MUTED);
+            deleteBtn.setContentAreaFilled(false);
+            deleteBtn.setBorderPainted(false);
+            deleteBtn.setFocusPainted(false);
+            deleteBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            deleteBtn.setToolTipText("Delete this file for everyone in the room");
+            deleteBtn.setVisible(false);
+            deleteBtn.addMouseListener(new MouseAdapter() {
+                @Override public void mouseEntered(MouseEvent e) { deleteBtn.setForeground(ThemeColors.STATUS_DANGER); }
+                @Override public void mouseExited(MouseEvent e) { deleteBtn.setForeground(ThemeColors.TEXT_MUTED); }
+            });
+
+            buttonBox.add(deleteBtn);
             buttonBox.add(openBtn);
             buttonBox.add(actionBtn);
 
@@ -2560,8 +2711,33 @@ public class MainHubFrame extends JFrame {
             detailsShown = true;
         }
 
+        /**
+         * Which room the file lives in and who shared it. The uploader and moderators get a
+         * Delete button (the server enforces the same rule); never while still uploading.
+         */
+        void setOwnership(String room, String uploader) {
+            this.room = room;
+            this.uploader = uploader;
+            boolean allowed = uploader != null && (uploader.equalsIgnoreCase(session.username)
+                || ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(session.role));
+            deleteBtn.setVisible(allowed && !uploading);
+            if (allowed && !deleteWired) {
+                deleteWired = true;
+                deleteBtn.addActionListener(e -> confirmDeleteFile(this));
+            }
+            revalidate();
+            repaint();
+        }
+
+        void markDeleting() {
+            deleteBtn.setEnabled(false);
+            statusLabel.setText("Deleting…");
+        }
+
         /** Our own upload finished and was verified: no download needed, just Open the original. */
         void uploadSucceeded(File original) {
+            uploading = false;
+            if (room != null) setOwnership(room, uploader);
             progressBar.setVisible(false);
             if (!detailsShown) { // FILE_ADDED may already have filled in the hash
                 statusLabel.setText("Uploaded by you • SHA-256 verified");

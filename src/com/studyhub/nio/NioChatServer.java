@@ -406,6 +406,46 @@ public class NioChatServer {
                 }
                 break;
 
+            case ProtocolConstants.CMD_DELETE_FILE:
+                if (parts.length >= 3 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    String filename = DataPersistenceManager.decodeField(parts[2]);
+                    if (!requireExistingRoom(ctx, room)) break;
+                    SharedFileRecord record = registry.findFile(room, filename);
+                    if (record == null) {
+                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+                            + filename + " is no longer in this room.");
+                        break;
+                    }
+                    // Only the person who shared the file, or a moderator, may delete it.
+                    if (!isModerator(ctx) && !record.getUploader().equalsIgnoreCase(ctx.getUsername())) {
+                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+                            + "Only the uploader or a moderator can delete " + record.getFilename() + ".");
+                        break;
+                    }
+                    registry.removeFileRecord(record);
+                    java.io.File stored = new java.io.File(new java.io.File(NetworkConfig.SHARED_STORAGE_DIR,
+                        com.studyhub.transfer.FileNameUtils.roomDirName(room)), record.getStoredFilename());
+                    String outcome = "Deleted " + stored.getPath();
+                    try {
+                        java.nio.file.Files.deleteIfExists(stored.toPath());
+                    } catch (IOException e) {
+                        // e.g. still open by a running download on Windows; it is already unlisted.
+                        outcome = "Unlisted; stored file could not be removed yet: " + e.getMessage();
+                    }
+                    String escapedName = DataPersistenceManager.encodeField(record.getFilename());
+                    broadcastToRoom(room, ProtocolConstants.EVT_FILE_REMOVED + ProtocolConstants.DELIMITER + room
+                        + ProtocolConstants.DELIMITER + escapedName + ProtocolConstants.DELIMITER + ctx.getUsername());
+                    // Append-only history: record the removal so replays hide the earlier file card.
+                    persistence.appendHistory(room, new DataPersistenceManager.HistoryEntry(
+                        ProtocolConstants.HIST_FILE_REMOVED, LocalTime.now().format(TIME_FMT), ctx.getUsername(),
+                        ctx.getRole(), ProtocolConstants.ENC_PLAIN, escapedName, ""));
+                    telemetrySink.accept(new PacketLogEvent(PacketLogEvent.Module.NIO_SELECTOR,
+                        PacketLogEvent.Direction.TX, "File Deleted",
+                        "Room: " + room + " | " + record.getFilename() + " by " + ctx.getUsername() + " | " + outcome));
+                }
+                break;
+
             case ProtocolConstants.CMD_DM:
                 if (parts.length >= 4 && ctx.isAuthenticated()) {
                     String targetUser = parts[1].trim();

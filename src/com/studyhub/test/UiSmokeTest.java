@@ -232,24 +232,32 @@ public final class UiSmokeTest {
         });
     }
 
-    /** Own upload = one card with "Open"; someone else's file = one card with "Download". */
+    /**
+     * Own upload = one row with "Open" + "Delete"; someone else's file = one row with "Download"
+     * and no "Delete"; a FILE_REMOVED event removes the row and leaves a notice.
+     */
     private static void verifySingleFileCard() throws Exception {
         java.io.File original = java.io.File.createTempFile("studyhub_ui_upload_", ".pdf");
         original.deleteOnExit();
         String name = original.getName();
         String sha = "10b4bae9f380ad86aa00000000000000000000000000000000000000000000ff";
         Object[] cardHolder = new Object[1];
+        String[] me = new String[1];
         onEdt(() -> {
-            String me = ((LoginDiscoveryDialog.SessionData) field(workspace, "session")).username;
-            // Simulate uploadFiles(): an upload card registered as pending, then a verified result.
+            me[0] = ((LoginDiscoveryDialog.SessionData) field(workspace, "session")).username;
+            // Simulate uploadFiles(): an upload row registered as pending, then a verified result.
             Class<?> cardClass = Class.forName("com.studyhub.ui.MainHubFrame$TransferCard");
             java.lang.reflect.Constructor<?> ctor = cardClass.getDeclaredConstructor(MainHubFrame.class, String.class, long.class, boolean.class);
             ctor.setAccessible(true);
             Object card = ctor.newInstance(workspace, name, 1_300_000L, true);
             cardHolder[0] = card;
-            Method append = MainHubFrame.class.getDeclaredMethod("appendCard", JComponent.class);
-            append.setAccessible(true);
-            append.invoke(workspace, card);
+            Method own = cardClass.getDeclaredMethod("setOwnership", String.class, String.class);
+            own.setAccessible(true);
+            own.invoke(card, "#general", me[0]);
+            require(!((JButton) field(card, "deleteBtn")).isVisible(), "No Delete while the upload is still running");
+            Method appendRow = MainHubFrame.class.getDeclaredMethod("appendFileRow", String.class, String.class, cardClass);
+            appendRow.setAccessible(true);
+            appendRow.invoke(workspace, me[0], "12:06:00", card);
             Method key = MainHubFrame.class.getDeclaredMethod("fileKey", String.class, String.class);
             key.setAccessible(true);
             String fileKey = (String) key.invoke(null, "#general", name);
@@ -263,29 +271,66 @@ public final class UiSmokeTest {
             done.setAccessible(true);
             done.invoke(card, original);
             // The server's announcement of our own upload arrives afterwards.
-            invokeString(workspace, "handleInboundNioFrame", "FILE_ADDED|#general|" + name + "|1300000|" + me + "|" + sha);
+            invokeString(workspace, "handleInboundNioFrame", "FILE_ADDED|#general|" + name + "|1300000|" + me[0] + "|" + sha);
         });
         onEdt(() -> {
             Object card = cardHolder[0];
-            long cardsForFile = java.util.Arrays.stream(((JComponent) field(workspace, "chatFeedPanel")).getComponents())
-                .filter(c -> c.getClass().getSimpleName().equals("TransferCard")).count();
-            require(cardsForFile == 1, "Own upload shows ONE file card (got " + cardsForFile + ")");
+            require(fileRows().size() == 1, "Own upload shows ONE file row (got " + fileRows().size() + ")");
             require(((JButton) field(card, "openBtn")).isVisible() && !((JButton) field(card, "actionBtn")).isVisible(),
                 "Uploader gets Open, not Download");
             require(((JLabel) field(card, "statusLabel")).getText().contains("Uploaded by you"),
                 "Own upload says \"Uploaded by you\"");
+            require(((JButton) field(card, "deleteBtn")).isVisible(), "Uploader can delete their own file");
             invokeString(workspace, "handleInboundNioFrame", "FILE_ADDED|#general|notes-from-sam.pdf|2048|sam|" + sha);
         });
         onEdt(() -> {
-            java.util.List<Component> fileCards = java.util.Arrays.stream(((JComponent) field(workspace, "chatFeedPanel")).getComponents())
-                .filter(c -> c.getClass().getSimpleName().equals("TransferCard")).toList();
-            Object other = fileCards.get(fileCards.size() - 1);
-            require(fileCards.size() == 2 && ((JButton) field(other, "actionBtn")).isVisible()
+            java.util.List<Component> rows = fileRows();
+            Object other = field(rows.get(rows.size() - 1), "card");
+            require(rows.size() == 2 && ((JButton) field(other, "actionBtn")).isVisible()
                     && !((JButton) field(other, "openBtn")).isVisible(),
-                "Someone else's file shows one card with Download");
+                "Someone else's file shows one row with Download");
+            require(!((JButton) field(other, "deleteBtn")).isVisible(), "Students cannot delete other people's files");
+            workspace.validate();
+            Component first = rows.get(0), second = rows.get(1);
+            require(second.getY() - (first.getY() + first.getHeight()) >= 0 && first.getHeight() > ((JComponent) field(first, "card")).getHeight(),
+                "File rows have a name/time header and do not overlap");
             workspace.validate();
             snapshot(workspace, "12-file-cards");
+            invokeString(workspace, "handleInboundNioFrame", "FILE_REMOVED|#general|" + name + "|" + me[0]);
         });
+        onEdt(() -> {
+            java.util.List<Component> rows = fileRows();
+            require(rows.size() == 1 && "notes-from-sam.pdf".equals(field(field(rows.get(0), "card"), "filename")),
+                "FILE_REMOVED removes the deleted file's row");
+            boolean notice = java.util.Arrays.stream(((JComponent) field(workspace, "chatFeedPanel")).getComponents())
+                .filter(c -> c instanceof JPanel).flatMap(c -> java.util.Arrays.stream(((JPanel) c).getComponents()))
+                .anyMatch(c -> c instanceof JLabel l && l.getText().contains("You deleted " + name));
+            require(notice, "A notice says who deleted the file");
+        });
+        // The vault list is refreshed by a background search task; give it a moment.
+        boolean vaultUpdated = false;
+        for (int i = 0; i < 30 && !vaultUpdated; i++) {
+            Thread.sleep(100);
+            boolean[] gone = new boolean[1];
+            onEdt(() -> {
+                javax.swing.DefaultListModel<?> vault = (javax.swing.DefaultListModel<?>) field(workspace, "vaultModel");
+                gone[0] = vault.size() > 0 && java.util.Collections.list(vault.elements()).stream()
+                    .noneMatch(r -> r.toString().contains(name) || name.equals(readFilename(r)));
+            });
+            vaultUpdated = gone[0];
+        }
+        require(vaultUpdated, "Deleted file disappears from the Room Study Vault");
+        onEdt(() -> { workspace.validate(); snapshot(workspace, "13-file-deleted"); });
+    }
+
+    private static String readFilename(Object record) {
+        try { return (String) record.getClass().getMethod("getFilename").invoke(record); }
+        catch (Exception e) { return ""; }
+    }
+
+    private static java.util.List<Component> fileRows() throws Exception {
+        return java.util.Arrays.stream(((JComponent) field(workspace, "chatFeedPanel")).getComponents())
+            .filter(c -> c.getClass().getSimpleName().equals("FileShareRow")).toList();
     }
 
     private interface EdtStep { void run() throws Exception; }

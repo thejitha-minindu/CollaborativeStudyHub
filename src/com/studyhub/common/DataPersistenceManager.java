@@ -610,6 +610,19 @@ public final class DataPersistenceManager {
         }
     }
 
+    /** Drops a deleted file from the vault index. Returns true when an entry was removed. */
+    public boolean removeVaultEntry(String fileId) {
+        if (fileId == null) return false;
+        lock.writeLock().lock();
+        try {
+            boolean removed = vault.removeIf(entry -> fileId.equals(entry.getFileId()));
+            if (removed) vaultDirty.set(true);
+            return removed;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
     /** Resolves the physical filename to stream back for a given room + user-facing name. */
     public VaultEntry findVaultEntry(String room, String originalFilename) {
         if (originalFilename == null) return null;

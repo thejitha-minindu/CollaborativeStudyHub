@@ -361,6 +361,14 @@ public class SafeRoomRegistry {
         }
     }
 
+    /** Removes a deleted file from the in-memory catalogue and the persisted vault index. */
+    public void removeFileRecord(SharedFileRecord record) {
+        synchronized (stateLock) {
+            fileCatalog.remove(record);
+        }
+        persistence.removeVaultEntry(record.getFileId());
+    }
+
     /** Persist-backed lookup used by the download path to map display name -> stored name. */
     public SharedFileRecord findFile(String room, String filename) {
         synchronized (stateLock) {

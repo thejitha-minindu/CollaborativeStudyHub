@@ -351,9 +351,7 @@ public class FileTransferServer {
     }
 
     private static String sanitizeRoomDir(String room) {
-        String cleaned = room == null ? "general" : room.replace("#", "");
-        cleaned = cleaned.replaceAll("[^A-Za-z0-9._\\-]", "_");
-        return cleaned.isEmpty() || cleaned.equals(".") || cleaned.equals("..") ? "general" : cleaned;
+        return FileNameUtils.roomDirName(room); // shared with file deletion in the NIO server
     }
 
     public void stop() {

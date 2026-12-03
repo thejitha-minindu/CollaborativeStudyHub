@@ -89,6 +89,8 @@ public class VerifyIntegrationTest {
             // 8. Test Disk Persistence: registration, rooms, history replay, vault index
             System.out.println("\n[PHASE 8] Testing Disk Persistence Engine (data/users.db, rooms.db, history_*, vault_index.db)...");
             testPersistenceRegistrationRoomsHistory(uploadedFileName);
+            System.out.println("\n[PHASE 8b] File deletion: uploader/moderator only, vault, storage and history...");
+            testFileDeletion();
             System.out.println("\n[PHASE 9] LAN routing, isolated client TLS, TOFU pinning, multi-user encryption, large frames...");
             testLanReliability();
 
@@ -444,6 +446,54 @@ public class VerifyIntegrationTest {
     // =========================================================================
     // PHASE 8: DISK PERSISTENCE (registration, rooms, history replay, vault)
     // =========================================================================
+    private static void testFileDeletion() throws Exception {
+        String room = "#network-programming";
+        DataPersistenceManager persistence = DataPersistenceManager.getInstance();
+        TlsAuthClient.AuthResult owner = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null).authenticate("student1", "pass123");
+        TlsAuthClient.AuthResult other = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null).authenticate("student2", "pass123");
+        assertTrue(owner.success && other.success, "Two students signed in for the deletion test");
+
+        File doc = File.createTempFile("studyhub_delete_", ".pdf");
+        doc.deleteOnExit();
+        Files.writeString(doc.toPath(), "%PDF-1.4\n% file deletion test\n%%EOF");
+        FileTransferClient.TransferResult up = new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, owner.sessionToken, null)
+            .uploadFile(room, doc, false);
+        assertTrue(up.success, "student1 uploaded " + doc.getName());
+        String name = doc.getName();
+        Path stored = Paths.get(NetworkConfig.SHARED_STORAGE_DIR, "network-programming", up.storedFilename);
+        assertTrue(Files.exists(stored) && persistence.findVaultEntry(room, name) != null, "Upload is stored and indexed");
+        String deleteFrame = ProtocolConstants.CMD_DELETE_FILE + "|" + room + "|" + DataPersistenceManager.encodeField(name);
+
+        try (NioProbe intruder = new NioProbe(other.sessionToken, "student2")) {
+            intruder.awaitFrame(ProtocolConstants.EVT_SYSTEM, 4000);
+            intruder.send(deleteFrame);
+            assertTrue(intruder.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only the uploader or a moderator", 4000) != null,
+                "Another student cannot delete someone else's file");
+            assertTrue(Files.exists(stored) && persistence.findVaultEntry(room, name) != null, "Rejected delete leaves the file intact");
+        }
+
+        try (NioProbe uploader = new NioProbe(owner.sessionToken, "student1")) {
+            uploader.awaitFrame(ProtocolConstants.EVT_SYSTEM, 4000);
+            uploader.send(ProtocolConstants.CMD_JOIN + "|" + room);
+            uploader.awaitFrame(ProtocolConstants.EVT_HISTORY_BATCH, 4000);
+            uploader.send(deleteFrame);
+            assertTrue(uploader.awaitFrameContains(ProtocolConstants.EVT_FILE_REMOVED, name, 4000) != null,
+                "Uploader's delete is broadcast to the room (FILE_REMOVED)");
+        }
+        assertTrue(persistence.findVaultEntry(room, name) == null, "Deleted file removed from data/vault_index.db");
+        assertTrue(!Files.exists(stored), "Deleted file removed from shared_storage/");
+        File target = File.createTempFile("studyhub_deleted_dl_", ".pdf");
+        target.delete();
+        assertTrue(!new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, other.sessionToken, null)
+            .downloadToFile(room, name, target, null).success, "A deleted file can no longer be downloaded");
+
+        Thread.sleep(600); // history is flushed by a background writer
+        boolean journaled = persistence.getRecentHistory(room, NetworkConfig.HISTORY_REPLAY_LIMIT).stream()
+            .anyMatch(e -> ProtocolConstants.HIST_FILE_REMOVED.equals(e.getKind())
+                && name.equals(DataPersistenceManager.decodeField(e.getPayload())));
+        assertTrue(journaled, "Deletion is journaled so history replay hides the file card");
+    }
+
     private static void testPersistenceRegistrationRoomsHistory(String uploadedFileName) throws Exception {
         DataPersistenceManager persistence = DataPersistenceManager.getInstance();
         Path dataDir = Paths.get(NetworkConfig.DATA_DIR);
