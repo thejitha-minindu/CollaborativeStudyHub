@@ -52,6 +52,7 @@ public class VerifyIntegrationTest {
         System.out.println("       RUNNING COLLABORATIVE STUDY HUB INTEGRATION TEST SUITE         ");
         System.out.println("======================================================================");
 
+        TestWorkspace.requireIsolated("VerifyIntegrationTest");
         if (System.getProperty("studyhub.knownHosts") == null) System.setProperty("studyhub.knownHosts",
             Path.of("build", "verification-known-hosts.properties").toString());
         StudyHubServerMain server = new StudyHubServerMain();
@@ -147,7 +148,7 @@ public class VerifyIntegrationTest {
     private static void testLanReliability() throws Exception {
         Path isolated = Files.createTempDirectory(Path.of("build"), "client-isolation-").toAbsolutePath();
         String javaExecutable = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        String classpath = Path.of("out").toAbsolutePath().toString();
+        String classpath = TestWorkspace.absoluteClasspath();
         Process child = new ProcessBuilder(javaExecutable, "-cp", classpath, "com.studyhub.test.IsolatedClientProbe", TEST_HOST)
             .directory(isolated.toFile()).redirectErrorStream(true).redirectOutput(isolated.resolve("probe.log").toFile()).start();
         boolean finished = child.waitFor(25, java.util.concurrent.TimeUnit.SECONDS);

@@ -11,6 +11,7 @@ import javax.swing.SwingUtilities;
 public final class ServerLifecycleTest {
     public static void main(String[] args) {
         int exit = 0;
+        TestWorkspace.requireIsolated("ServerLifecycleTest");
         System.setProperty("studyhub.knownHosts", "build/lifecycle-known-hosts.properties");
         try {
             StudyHubServerMain candidate = new StudyHubServerMain();

@@ -83,20 +83,18 @@ Each host process exposes wildcard listeners on TCP **9443, 9000, 9005** and UDP
 ## Build and verify
 
 ```text
-build.bat
-# or: bash build.sh
-java -cp out com.studyhub.test.VerifyIntegrationTest
+run_tests.bat
+# or: bash run_tests.sh
 ```
 
-The dependency-free headless suite starts a real server on the original ports and exits nonzero on failure. It checks discovery's non-loopback IPv4 when available, TLS and authentication, file upload/download and tamper rejection, NIO fragmentation and history, thread-pool HTTP work, persistence, a separate fresh client process without `certs/`, correct saved fingerprints, rejection of changed/expired/wrong-identity certificates, cross-member decryption, live two-member chat/typing/profile updates, and large network frames. Test TOFU pins and temporary certificate fixtures stay under `build/`; the test uses the preferred LAN IPv4 when available. Run with all required ports free. Tests create evaluation records/files in the host's ignored runtime folders; use a disposable repository copy for a pristine workspace.
+The dependency-free headless suite starts a real server on the original ports and exits nonzero on failure. It checks discovery's non-loopback IPv4 when available, TLS and authentication, file upload/download and tamper rejection, NIO fragmentation and history, thread-pool HTTP work, persistence, a separate fresh client process without `certs/`, correct saved fingerprints, rejection of changed/expired/wrong-identity certificates, cross-member decryption, live two-member chat/typing/profile updates, and large network frames. Test TOFU pins and temporary certificate fixtures stay under `build/`; the test uses the preferred LAN IPv4 when available. Run with all required ports free, so close any running StudyHub host first. The script builds the project, then runs `VerifyIntegrationTest` and `ServerLifecycleTest` inside a fresh `build/test-workspace/`, so test accounts, rooms such as `#persist-…`, the large-frame message and test uploads never reach your real `data/` and `shared_storage/`. Started directly from the repository folder, both suites refuse to run; pass `-Dstudyhub.allowRealWorkspace=true` only if you really want them to write there.
 
 For graphical layout and interaction checks on a desktop:
 
 ```text
 java -cp out com.studyhub.test.UiSmokeTest
-java -cp out com.studyhub.test.ServerLifecycleTest
 ```
 
-This opens and closes test windows, verifies onboarding/defaults, IP validation, hidden diagnostics, shortcut activation, all five tabs, and tamper-state reset, and writes rendered previews to `build/ui-review/`. It does not host a server or require seeded credentials. `ServerLifecycleTest` separately checks port-conflict rollback, successful embedded-host retry, discovery of the chosen workspace name, TLS sign-in, repeated-start idempotence, and shutdown.
+This opens and closes test windows, verifies onboarding/defaults, IP validation, hidden diagnostics, shortcut activation, all five tabs, and tamper-state reset, and writes rendered previews to `build/ui-review/`. It does not host a server or require seeded credentials, so it runs from the repository folder. `ServerLifecycleTest` (run by `run_tests`) separately checks port-conflict rollback, successful embedded-host retry, discovery of the chosen workspace name, TLS sign-in, repeated-start idempotence, and shutdown.
 
 Compilation targets Java 17 using only JDK APIs. Passing a same-machine or isolated-network suite does not by itself prove a router/firewall path between two physical laptops; perform the two-laptop steps above on the actual Wi-Fi before an evaluation.
