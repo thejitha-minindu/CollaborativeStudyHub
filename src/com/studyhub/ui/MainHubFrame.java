@@ -146,7 +146,8 @@ public class MainHubFrame extends JFrame {
     private final List<SharedFileRecord> allRoomFiles = new ArrayList<>();
 
     // Feed & Composer
-    private final JPanel chatFeedPanel = new JPanel();
+    /** Feed that always matches the viewport width, so messages wrap instead of scrolling sideways. */
+    private final JPanel chatFeedPanel = new ScrollableFeed();
     private final JScrollPane chatScrollPane = new JScrollPane(chatFeedPanel);
     private final List<MessageCard> messageCards = new ArrayList<>();
     private final Component chatFiller = Box.createVerticalGlue();
@@ -830,6 +831,20 @@ public class MainHubFrame extends JFrame {
         chatScrollPane.getViewport().setBackground(ThemeColors.BG_CHAT);
         chatScrollPane.setBorder(null);
         chatScrollPane.getVerticalScrollBar().setUI(new ModernScrollBarUI(6));
+        chatScrollPane.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        chatScrollPane.getVerticalScrollBar().setUnitIncrement(24);
+        // Re-wrap every message when the chat area changes width (window resize, inspector drawer).
+        chatScrollPane.getViewport().addComponentListener(new java.awt.event.ComponentAdapter() {
+            private int lastWidth = -1;
+            @Override
+            public void componentResized(java.awt.event.ComponentEvent e) {
+                int width = chatScrollPane.getViewport().getWidth();
+                if (width == lastWidth) return;
+                lastWidth = width;
+                for (MessageCard card : messageCards) card.renderText(activeSearchQuery);
+                chatFeedPanel.revalidate();
+            }
+        });
 
         newMessagesFloatBtn = new PillButton("↓ New messages", ThemeColors.ACCENT_PRIMARY, ThemeColors.ACCENT_HOVER, ThemeColors.TEXT_PRIMARY, 14);
         newMessagesFloatBtn.setFont(ThemeColors.FONT_MUTED);
@@ -1983,7 +1998,8 @@ public class MainHubFrame extends JFrame {
             setLayout(new BorderLayout(12, 4));
             setBackground(ThemeColors.BG_CHAT);
             setBorder(BorderFactory.createEmptyBorder(consecutive ? 2 : 8, 8, 2, 8));
-            setMaximumSize(new Dimension(Integer.MAX_VALUE, 420));
+            // No fixed height cap (see getMaximumSize): a capped card clipped long messages,
+            // which then painted outside their box and flickered on hover.
 
             JPanel contentBox = new JPanel();
             contentBox.setLayout(new BoxLayout(contentBox, BoxLayout.Y_AXIS));
@@ -2138,8 +2154,24 @@ public class MainHubFrame extends JFrame {
         }
 
         private void renderText(String query) {
-            textLabel.setText("<html><body style='width: 560px; color: #f2f3f5; font-family: Dialog; font-size: 13px;'>"
-                + highlightHtml(text, query) + "</body></html>");
+            int target = messageTextWidth();
+            String body = highlightHtml(text, query);
+            setBodyHtml(target, body);
+            // Swing's HTML engine scales CSS px (about x1.3 by default), so a CSS width does not
+            // equal on-screen pixels. Measure once and shrink so the text truly fits the target.
+            int actual = textLabel.getPreferredSize().width;
+            if (actual > target) setBodyHtml(Math.max(120, (int) ((long) target * target / actual) - 2), body);
+        }
+
+        private void setBodyHtml(int cssWidth, String body) {
+            textLabel.setText("<html><body style='width: " + cssWidth + "px; color: #f2f3f5; font-family: Dialog; font-size: 13px;'>"
+                + body + "</body></html>");
+        }
+
+        /** Grow to fit the whole message; BoxLayout would otherwise stretch or clip the card. */
+        @Override
+        public Dimension getMaximumSize() {
+            return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
         }
 
         /** Applies the Ctrl+F query; returns true when this card contains a hit. */
@@ -2147,6 +2179,30 @@ public class MainHubFrame extends JFrame {
             boolean hit = !query.isEmpty() && text != null && text.toLowerCase().contains(query.toLowerCase());
             renderText(query);
             return hit;
+        }
+    }
+
+    /**
+     * On-screen width for message body text: the visible chat width minus the avatar column
+     * (~100px from the feed's left edge to the text) and right padding (~24px), plus a safety
+     * margin, clamped to a comfortable reading measure.
+     */
+    private int messageTextWidth() {
+        int viewport = chatScrollPane.getViewport().getWidth();
+        if (viewport <= 0) return 560; // not laid out yet; corrected on the first resize event
+        return Math.max(180, Math.min(760, viewport - 150));
+    }
+
+    /** Vertical-only scrolling surface: always as wide as the viewport, never wider. */
+    private static final class ScrollableFeed extends JPanel implements javax.swing.Scrollable {
+        @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+        @Override public int getScrollableUnitIncrement(java.awt.Rectangle r, int orientation, int direction) { return 24; }
+        @Override public int getScrollableBlockIncrement(java.awt.Rectangle r, int orientation, int direction) {
+            return Math.max(24, r.height - 48);
+        }
+        @Override public boolean getScrollableTracksViewportWidth() { return true; }
+        @Override public boolean getScrollableTracksViewportHeight() {
+            return getParent() != null && getPreferredSize().height < getParent().getHeight();
         }
     }
 

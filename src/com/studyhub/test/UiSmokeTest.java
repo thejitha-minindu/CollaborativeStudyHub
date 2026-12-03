@@ -60,6 +60,7 @@ public final class UiSmokeTest {
                 } catch (Exception e) { throw new RuntimeException(e); }
             });
             verifyRoomHistoryReplay();
+            verifyLongMessageLayout();
             Thread.sleep(500);
             SwingUtilities.invokeAndWait(() -> {
                 try {
@@ -116,6 +117,38 @@ public final class UiSmokeTest {
             catch (Exception e) { throw new RuntimeException(e); }
         });
     }
+    /** A very long message must wrap inside the chat area: no sideways scrolling, no clipping. */
+    private static void verifyLongMessageLayout() throws Exception {
+        String longText = "Long wrapped message ".repeat(400);
+        com.studyhub.common.DataPersistenceManager.HistoryEntry entry = new com.studyhub.common.DataPersistenceManager.HistoryEntry(
+            "MSG", "12:02", "alex", "STUDENT", "PLAIN", longText, "");
+        String replay = "HISTORY_BATCH|#general|1|" + com.studyhub.common.DataPersistenceManager.encodeField(entry.toLine());
+        SwingUtilities.invokeAndWait(() -> {
+            try { invokeString(workspace, "handleInboundNioFrame", replay); } catch (Exception e) { throw new RuntimeException(e); }
+        });
+        SwingUtilities.invokeAndWait(() -> {
+            try {
+                workspace.validate();
+                JScrollPane scroll = (JScrollPane) field(workspace, "chatScrollPane");
+                require(scroll.getHorizontalScrollBarPolicy() == JScrollPane.HORIZONTAL_SCROLLBAR_NEVER,
+                    "Chat feed never scrolls sideways");
+                java.util.List<?> cards = (java.util.List<?>) field(workspace, "messageCards");
+                JComponent card = (JComponent) cards.get(cards.size() - 1);
+                JComponent label = (JComponent) field(card, "textLabel");
+                int viewportWidth = scroll.getViewport().getWidth();
+                Point labelRight = SwingUtilities.convertPoint(label, label.getWidth(), 0, scroll.getViewport());
+                // The label must be given at least the width its wrapped HTML needs; otherwise the
+                // text is clipped on the right even though the box itself fits.
+                require(card.getWidth() <= viewportWidth && labelRight.x <= viewportWidth
+                        && label.getWidth() >= label.getPreferredSize().width,
+                    "Long message wraps within the visible chat width");
+                require(card.getHeight() >= card.getPreferredSize().height && card.getHeight() > 420,
+                    "Long message card grows to fit its text instead of clipping");
+                snapshot(workspace, "09-long-message");
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+    }
+
     private static void verifyRenderedMessages(String plain, String secret) throws Exception {
         java.util.List<?> cards = (java.util.List<?>)field(workspace, "messageCards");
         require(cards.size() == 2 && plain.equals(field(cards.get(0), "text")) && secret.equals(field(cards.get(1), "text")),
