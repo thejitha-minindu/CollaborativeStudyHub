@@ -23,6 +23,12 @@ public final class ProtocolConstants {
     public static final String ROLE_STUDENT = "STUDENT";
     public static final String ROLE_MODERATOR = "MODERATOR";
 
+    /**
+     * Room names: '#' followed by 1-32 letters, digits, '-' or '_'. Keeping the character set
+     * filesystem-safe means two distinct rooms can never map to the same history_<room>.log.
+     */
+    public static final String ROOM_NAME_REGEX = "#[A-Za-z0-9_-]{1,32}";
+
     // TLS Auth Protocol Commands (Port 9443)
     public static final String CMD_AUTH = "AUTH";
     public static final String RESP_AUTH_OK = "AUTH_OK";
@@ -43,6 +49,7 @@ public final class ProtocolConstants {
     // NIO Commands added for the persistent / collaborative upgrades
     public static final String CMD_HISTORY = "HISTORY";            // request replay of a room transcript
     public static final String CMD_CREATE_ROOM = "CREATE_ROOM";    // CREATE_ROOM|<room>|<topic>
+    public static final String CMD_DELETE_FILE = "DELETE_FILE";    // DELETE_FILE|<room>|<escaped filename> (uploader or moderator)
     public static final String CMD_PIN = "PIN";                    // PIN|<room>|<payload> (empty payload = unpin)
     public static final String CMD_SET_TOPIC = "SET_TOPIC";        // SET_TOPIC|<room>|<topic>
 
@@ -51,6 +58,7 @@ public final class ProtocolConstants {
     public static final String EVT_USER_LIST = "USER_LIST";
     public static final String EVT_LINK_CARD = "LINK_CARD";
     public static final String EVT_FILE_ADDED = "FILE_ADDED";
+    public static final String EVT_FILE_REMOVED = "FILE_REMOVED";   // FILE_REMOVED|<room>|<escaped filename>|<deletedBy>
     public static final String EVT_PRESENCE_UPDATE = "PRESENCE_UPDATE";
     public static final String EVT_SYSTEM = "SYSTEM";
 
@@ -104,5 +112,6 @@ public final class ProtocolConstants {
     public static final String HIST_MSG = "MSG";
     public static final String HIST_LINK = "LINK";
     public static final String HIST_FILE = "FILE";
+    public static final String HIST_FILE_REMOVED = "FILE_REMOVED"; // payload: escaped filename
     public static final String HIST_SYSTEM = "SYSTEM";
 }

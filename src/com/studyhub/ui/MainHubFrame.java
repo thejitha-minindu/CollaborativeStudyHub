@@ -123,18 +123,58 @@ public class MainHubFrame extends JFrame {
 
     // Member & Vault Models
     private final DefaultListModel<MemberItem> membersModel = new DefaultListModel<>();
-    private final JList<MemberItem> membersList = new JList<>(membersModel);
+    private final JList<MemberItem> membersList = new JList<>(membersModel) {
+        /** Empty state instead of a blank panel while nobody is listed. */
+        @Override
+        protected void paintComponent(java.awt.Graphics g) {
+            super.paintComponent(g);
+            if (getModel().getSize() > 0) return;
+            java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
+            g2.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING,
+                java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g2.setColor(ThemeColors.TEXT_MUTED);
+            g2.setFont(ThemeColors.FONT_BODY);
+            int lineHeight = g2.getFontMetrics().getHeight();
+            g2.drawString(connected ? "No one is in this room yet." : "Connecting to workspace...", 2, lineHeight);
+            if (connected) g2.drawString("Invite friends to join you.", 2, lineHeight * 2);
+            g2.dispose();
+        }
+    };
 
     private final DefaultListModel<SharedFileRecord> vaultModel = new DefaultListModel<>();
     private final JList<SharedFileRecord> vaultList = new JList<>(vaultModel);
     private final List<SharedFileRecord> allRoomFiles = new ArrayList<>();
+    /** Our own uploads still waiting for the server's FILE_ADDED (EDT only), keyed by fileKey(). */
+    private final Map<String, TransferCard> pendingUploadCards = new java.util.HashMap<>();
+    /** Files we uploaded this session -> the original on this computer, so we can "Open" them. */
+    private final Map<String, File> uploadedLocalFiles = new java.util.HashMap<>();
 
     // Feed & Composer
-    private final JPanel chatFeedPanel = new JPanel();
+    /** Feed that always matches the viewport width, so messages wrap instead of scrolling sideways. */
+    private final JPanel chatFeedPanel = new ScrollableFeed();
     private final JScrollPane chatScrollPane = new JScrollPane(chatFeedPanel);
     private final List<MessageCard> messageCards = new ArrayList<>();
     private final Component chatFiller = Box.createVerticalGlue();
-    private final JTextField messageInput = new JTextField();
+    private final JTextField messageInput = new JTextField() {
+        /** Paints a "Message #room" hint while the composer is empty. */
+        @Override
+        protected void paintComponent(java.awt.Graphics g) {
+            super.paintComponent(g);
+            if (!getText().isEmpty()) return;
+            java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
+            g2.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING,
+                java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g2.setColor(ThemeColors.TEXT_MUTED);
+            g2.setFont(getFont());
+            java.awt.Insets in = getInsets();
+            java.awt.FontMetrics fm = g2.getFontMetrics();
+            int y = in.top + (getHeight() - in.top - in.bottom - fm.getHeight()) / 2 + fm.getAscent();
+            String room = currentRoom == null ? "" : currentRoom;
+            String hint = room.startsWith("DM:") ? "Message " + room.substring(3) : "Message " + room;
+            g2.drawString(hint, in.left + 2, y);
+            g2.dispose();
+        }
+    };
     private final PillButton sendBtn = new PillButton("Send");
     private final PillButton aesToggleBtn = new PillButton("", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.STATUS_ONLINE, 12);
     private final JLabel typingIndicatorLabel = new JLabel(" ");
@@ -172,8 +212,11 @@ public class MainHubFrame extends JFrame {
     private boolean inspectorExpanded = false;
     private Timer drawerAnimation;
     private JLabel profileNameLabel;
+    private AvatarComponent profileAvatar;
     private final JLabel emptyRoom = new JLabel("<html><h2>Welcome to the conversation</h2>Drop files here or start the conversation</html>");
     private final Map<String, String> memberNames = new LinkedHashMap<>();
+    /** Roles from USER_LIST (username -> STUDENT / MODERATOR), for the MOD badge. */
+    private final Map<String, String> memberRoles = new LinkedHashMap<>();
     private final java.util.concurrent.ExecutorService writes = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "Workspace-Writer"); t.setDaemon(true); return t;
     });
@@ -216,16 +259,23 @@ public class MainHubFrame extends JFrame {
             this.time = time != null ? time : "";
         }
 
-        /** Wire format (fields escaped so it stays a single protocol field). */
+        /**
+         * Wire format. The three sub-fields are joined by '|', and the whole reference is then
+         * escaped once more so it occupies exactly ONE protocol field. Without the outer escape
+         * the server split it apart and glued sender/snippet onto the message body, which broke
+         * decryption of every encrypted reply.
+         */
         String toWire() {
-            return DataPersistenceManager.encodeField(sender)
+            return DataPersistenceManager.encodeField(
+                DataPersistenceManager.encodeField(sender)
                 + "|" + DataPersistenceManager.encodeField(snippet)
-                + "|" + DataPersistenceManager.encodeField(time);
+                + "|" + DataPersistenceManager.encodeField(time));
         }
 
         static ReplyReference fromWire(String wire) {
             if (wire == null || wire.trim().isEmpty()) return null;
-            String[] parts = wire.split(ProtocolConstants.DELIMITER_REGEX, -1);
+            // Undo the outer escape from toWire(); a legacy unescaped value passes through as-is.
+            String[] parts = DataPersistenceManager.decodeField(wire).split(ProtocolConstants.DELIMITER_REGEX, -1);
             String sender = parts.length > 0 ? DataPersistenceManager.decodeField(parts[0]) : "";
             String snippet = parts.length > 1 ? DataPersistenceManager.decodeField(parts[1]) : "";
             String time = parts.length > 2 ? DataPersistenceManager.decodeField(parts[2]) : "";
@@ -335,8 +385,9 @@ public class MainHubFrame extends JFrame {
         unpinBtn.setBorderPainted(false);
         unpinBtn.setFocusPainted(false);
         unpinBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        unpinBtn.setToolTipText("Unpin (moderators only)");
+        unpinBtn.setToolTipText("Unpin");
         unpinBtn.addActionListener(e -> clearPinnedMessage());
+        unpinBtn.setVisible(ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(session.role)); // moderator-only
 
         pinnedBanner.add(pinIcon, BorderLayout.WEST);
         pinnedBanner.add(pinnedLabel, BorderLayout.CENTER);
@@ -402,7 +453,7 @@ public class MainHubFrame extends JFrame {
     /** Stops every client-side networking task before the window goes away. */
     private void shutdownNetworking() {
         intentionalDisconnect = true;
-        connected = false;
+        connected = false; SwingUtilities.invokeLater(membersList::repaint);
         if (idlePulseTimer != null) idlePulseTimer.stop();
         if (typingDebounceTimer != null) typingDebounceTimer.stop();
         if (reconnectTimer != null) reconnectTimer.stop();
@@ -522,6 +573,8 @@ public class MainHubFrame extends JFrame {
         userPanel.setOpaque(false);
 
         AvatarComponent avatar = new AvatarComponent(session.username, 34, ThemeColors.STATUS_ONLINE, true);
+        avatar.setIdentity(session.username, session.displayName);
+        profileAvatar = avatar;
 
         JPanel namePanel = new JPanel();
         namePanel.setLayout(new BoxLayout(namePanel, BoxLayout.Y_AXIS));
@@ -620,7 +673,12 @@ public class MainHubFrame extends JFrame {
 
         if (res == JOptionPane.OK_OPTION && !nameField.getText().trim().isEmpty()) {
             String raw = nameField.getText().trim();
-            String roomFormatted = raw.startsWith("#") ? raw : "#" + raw;
+            String roomFormatted = (raw.startsWith("#") ? raw : "#" + raw).replace(' ', '-');
+            if (!roomFormatted.matches(ProtocolConstants.ROOM_NAME_REGEX)) {
+                ToastNotification.show(this, "Invalid room name",
+                    "Use up to 32 letters, digits, - or _ (e.g. operating-systems).", ToastNotification.Type.WARNING);
+                return;
+            }
             String topic = topicField.getText().trim();
 
             // Ask the server to persist the room - it answers with a fresh ROOM_LIST.
@@ -773,9 +831,7 @@ public class MainHubFrame extends JFrame {
         chatFeedPanel.setBackground(ThemeColors.BG_CHAT);
         chatFeedPanel.setBorder(BorderFactory.createEmptyBorder(12, 16, 12, 16));
         if (chatFeedPanel.getComponentCount() == 0) {
-            emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
-            emptyRoom.setBorder(BorderFactory.createEmptyBorder(28, 20, 28, 20));
-            chatFeedPanel.add(emptyRoom);
+            addEmptyRoomState();
         }
         chatFeedPanel.add(chatFiller);
 
@@ -783,6 +839,20 @@ public class MainHubFrame extends JFrame {
         chatScrollPane.getViewport().setBackground(ThemeColors.BG_CHAT);
         chatScrollPane.setBorder(null);
         chatScrollPane.getVerticalScrollBar().setUI(new ModernScrollBarUI(6));
+        chatScrollPane.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        chatScrollPane.getVerticalScrollBar().setUnitIncrement(24);
+        // Re-wrap every message when the chat area changes width (window resize, inspector drawer).
+        chatScrollPane.getViewport().addComponentListener(new java.awt.event.ComponentAdapter() {
+            private int lastWidth = -1;
+            @Override
+            public void componentResized(java.awt.event.ComponentEvent e) {
+                int width = chatScrollPane.getViewport().getWidth();
+                if (width == lastWidth) return;
+                lastWidth = width;
+                for (MessageCard card : messageCards) card.renderText(activeSearchQuery);
+                chatFeedPanel.revalidate();
+            }
+        });
 
         newMessagesFloatBtn = new PillButton("↓ New messages", ThemeColors.ACCENT_PRIMARY, ThemeColors.ACCENT_HOVER, ThemeColors.TEXT_PRIMARY, 14);
         newMessagesFloatBtn.setFont(ThemeColors.FONT_MUTED);
@@ -1013,6 +1083,7 @@ public class MainHubFrame extends JFrame {
 
         JScrollPane vaultScroll = new JScrollPane(vaultList);
         vaultScroll.setBorder(null);
+        vaultScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         vaultScroll.getVerticalScrollBar().setUI(new ModernScrollBarUI(4));
         vaultScroll.getViewport().setBackground(ThemeColors.BG_PANEL);
 
@@ -1038,7 +1109,7 @@ public class MainHubFrame extends JFrame {
             try {
                 nioChannel = SocketChannel.open();
                 nioChannel.socket().connect(new InetSocketAddress(session.host, session.nioPort), NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
-                connected = true;
+                connected = true; SwingUtilities.invokeLater(membersList::repaint);
 
                 inspectorPanel.logEvent(new PacketLogEvent(
                     PacketLogEvent.Module.NIO_SELECTOR,
@@ -1094,7 +1165,7 @@ public class MainHubFrame extends JFrame {
                     break;
                 }
             }
-            connected = false;
+            connected = false; SwingUtilities.invokeLater(membersList::repaint);
             if (!intentionalDisconnect) {
                 SwingUtilities.invokeLater(this::handleDisconnected);
             }
@@ -1107,7 +1178,7 @@ public class MainHubFrame extends JFrame {
         if (intentionalDisconnect) {
             return;
         }
-        connected = false;
+        connected = false; SwingUtilities.invokeLater(membersList::repaint);
         reconnectAttempt = 0;
         showReconnectBanner(true);
 
@@ -1153,7 +1224,7 @@ public class MainHubFrame extends JFrame {
                     if (intentionalDisconnect) { fresh.close(); return; }
                     closeChannel();
                     nioChannel = fresh;
-                    connected = true;
+                    connected = true; SwingUtilities.invokeLater(membersList::repaint);
                     restored = true;
 
                     inspectorPanel.logEvent(new PacketLogEvent(
@@ -1233,9 +1304,14 @@ public class MainHubFrame extends JFrame {
                                 String u = us[0];
                                 String st = (us.length > 1) ? us[1] : ProtocolConstants.STATUS_ONLINE;
                                 String role = us.length > 2 ? us[2] : ProtocolConstants.ROLE_STUDENT;
+                                memberRoles.put(u, role);
                                 if (us.length > 3) memberNames.put(u, new String(java.util.Base64.getDecoder().decode(us[3]), java.nio.charset.StandardCharsets.UTF_8));
-                                membersModel.addElement(new MemberItem(u, st, role, memberNames.getOrDefault(u, u)));
+                                membersModel.addElement(new MemberItem(u, st, role, displayNameFor(u)));
                             }
+                            // History is replayed before the member list arrives, so cards drawn
+                            // earlier still show raw usernames; update them now.
+                            for (MessageCard card : messageCards) card.refreshIdentity();
+                            for (Component c : chatFeedPanel.getComponents()) if (c instanceof FileShareRow row) row.refreshIdentity();
                         }
                     }
                     break;
@@ -1254,6 +1330,14 @@ public class MainHubFrame extends JFrame {
                     }
                     break;
 
+                case ProtocolConstants.EVT_FILE_REMOVED: {
+                    // FILE_REMOVED|<room>|<escaped filename>|<deletedBy>
+                    if (parts.length >= 4 && parts[1].equalsIgnoreCase(currentRoom)) {
+                        onFileRemoved(parts[1], DataPersistenceManager.decodeField(parts[2]), parts[3]);
+                    }
+                    break;
+                }
+
                 case ProtocolConstants.EVT_FILE_ADDED: {
                     // FILE_ADDED|<room>|<filename>|<size>|<uploader>|<sha256>
                     if (parts.length >= 6) {
@@ -1269,11 +1353,17 @@ public class MainHubFrame extends JFrame {
                                 allRoomFiles.add(rec);
                             }
                             refreshVaultModel();
-                            renderFileVaultCard(room, filename, size, uploader, sha256);
+                            TransferCard own = uploader.equalsIgnoreCase(session.username)
+                                ? pendingUploadCards.remove(fileKey(room, filename)) : null;
+                            if (own != null) {
+                                own.showFileDetails(uploader, sha256); // one card per file
+                            } else {
+                                renderFileVaultCard(room, filename, size, uploader, sha256, nowTime());
+                            }
                         }
                         if (!uploader.equalsIgnoreCase(session.username)) {
                             ToastNotification.show(MainHubFrame.this, "New File Shared",
-                                filename + " in " + room + " by " + uploader, ToastNotification.Type.SUCCESS);
+                                filename + " in " + room + " by " + displayNameFor(uploader), ToastNotification.Type.SUCCESS);
                             Toolkit.getDefaultToolkit().beep();
                         }
                     }
@@ -1355,6 +1445,9 @@ public class MainHubFrame extends JFrame {
                     if (parts.length >= 2) {
                         session.displayName = DataPersistenceManager.decodeField(parts[1]);
                         profileNameLabel.setText(session.displayName);
+                        if (profileAvatar != null) profileAvatar.setIdentity(session.username, session.displayName);
+                        for (MessageCard card : messageCards) card.refreshIdentity();
+                        for (Component c : chatFeedPanel.getComponents()) if (c instanceof FileShareRow row) row.refreshIdentity();
                         ToastNotification.show(this, "Profile updated", "Your display name has been saved.", ToastNotification.Type.SUCCESS);
                     }
                     break;
@@ -1418,8 +1511,13 @@ public class MainHubFrame extends JFrame {
                     DataPersistenceManager.decodeField(f[0]),
                     Long.parseLong(f[1]),
                     DataPersistenceManager.decodeField(f[2]),
-                    DataPersistenceManager.decodeField(f[3]));
+                    DataPersistenceManager.decodeField(f[3]),
+                    entry.getTimestamp());
             }
+
+        } else if (ProtocolConstants.HIST_FILE_REMOVED.equalsIgnoreCase(entry.getKind())) {
+            // History is append-only: a later "removed" entry hides the earlier file card.
+            onFileRemoved(currentRoom, DataPersistenceManager.decodeField(entry.getPayload()), entry.getSender());
         }
     }
 
@@ -1510,16 +1608,16 @@ public class MainHubFrame extends JFrame {
 
     private void switchRoom(String newRoom) {
         currentRoom = newRoom;
+        pendingUploadCards.clear(); // their cards leave the feed with the old room
         currentRoomHeaderLabel.setText(newRoom);
+        messageInput.repaint(); // refresh the "Message #room" placeholder
         String topic = roomTopics.get(newRoom);
         currentRoomTopicLabel.setText((topic == null || topic.isEmpty())
             ? DataPersistenceManager.defaultRoomTopic(newRoom) : topic);
 
         chatFeedPanel.removeAll();
         if (chatFeedPanel.getComponentCount() == 0) {
-            emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
-            emptyRoom.setBorder(BorderFactory.createEmptyBorder(28, 20, 28, 20));
-            chatFeedPanel.add(emptyRoom);
+            addEmptyRoomState();
         }
         chatFeedPanel.add(chatFiller);
         chatFeedPanel.revalidate();
@@ -1562,10 +1660,13 @@ public class MainHubFrame extends JFrame {
     }
 
     private void pinMessage(String sender, String snippet, String time) {
-        String payload = DataPersistenceManager.encodeField(session.username)
+        // Escape the joined record once more so it travels as ONE protocol field; otherwise
+        // the server keeps only the first sub-field (the pinner's name) and drops the text.
+        String payload = DataPersistenceManager.encodeField(
+            DataPersistenceManager.encodeField(session.username)
             + "|" + DataPersistenceManager.encodeField(time)
             + "|" + DataPersistenceManager.encodeField(sender)
-            + "|" + DataPersistenceManager.encodeField(stripToLength(snippet, 160));
+            + "|" + DataPersistenceManager.encodeField(stripToLength(snippet, 160)));
         String cmd = ProtocolConstants.CMD_PIN + ProtocolConstants.DELIMITER + currentRoom
             + ProtocolConstants.DELIMITER + payload;
         sendNioFrame(cmd);
@@ -1590,7 +1691,8 @@ public class MainHubFrame extends JFrame {
             topBannerHost.repaint();
             return;
         }
-        String[] f = DataPersistenceManager.split(pinnedPayload);
+        // Undo the outer escape added in pinMessage(); legacy values pass through unchanged.
+        String[] f = DataPersistenceManager.split(DataPersistenceManager.decodeField(pinnedPayload));
         String by = f.length > 0 ? DataPersistenceManager.decodeField(f[0]) : "";
         String time = f.length > 1 ? DataPersistenceManager.decodeField(f[1]) : "";
         String sender = f.length > 2 ? DataPersistenceManager.decodeField(f[2]) : "";
@@ -1789,9 +1891,15 @@ public class MainHubFrame extends JFrame {
         for (File file : files) {
             // The card is built on the EDT (it may arrive from the drag & drop thread).
             final TransferCard[] holder = new TransferCard[1];
+            final String key = fileKey(uploadRoom, FileNameUtils.sanitizeName(file.getName()));
             runOnEdt(() -> {
-                holder[0] = new TransferCard(file.getName(), file.length(), true);
-                appendCard(holder[0]);
+                // Use the same sanitized name the server stores, so later Delete requests match.
+                holder[0] = new TransferCard(FileNameUtils.sanitizeName(file.getName()), file.length(), true);
+                holder[0].setOwnership(uploadRoom, session.username);
+                appendFileRow(session.username, nowTime(), holder[0]);
+                // The server also announces our own upload (FILE_ADDED); that announcement
+                // updates this card instead of adding a second one for the same file.
+                pendingUploadCards.put(key, holder[0]);
             });
             final TransferCard card = holder[0];
 
@@ -1808,15 +1916,17 @@ public class MainHubFrame extends JFrame {
                 SwingUtilities.invokeLater(() -> {
                     if (card == null) return;
                     if (result.success) {
-                        card.complete("Uploaded · " + result.storedFilename,
-                            ThemeColors.STATUS_ONLINE);
+                        uploadedLocalFiles.put(key, file);
+                        card.uploadSucceeded(file);
                         ToastNotification.show(MainHubFrame.this, "File Upload Verified",
                             file.getName() + " saved to the server vault.", ToastNotification.Type.SUCCESS);
                     } else if (result.tampered) {
+                        pendingUploadCards.remove(key);
                         card.complete("Integrity check failed — file rejected", ThemeColors.STATUS_DANGER);
                         ToastNotification.show(MainHubFrame.this, "TAMPER DETECTED",
                             "Server rejected upload! Computed: " + result.actualSha, ToastNotification.Type.ERROR);
                     } else {
+                        pendingUploadCards.remove(key);
                         card.complete("Upload failed: " + result.message, ThemeColors.STATUS_DANGER);
                         ToastNotification.show(MainHubFrame.this, "Upload Failed", result.message, ToastNotification.Type.ERROR);
                     }
@@ -1920,6 +2030,15 @@ public class MainHubFrame extends JFrame {
         private final ReplyReference reply;
         private final JLabel textLabel;
         private final JPanel actionBox;
+        /** Child controls that also receive hover events (the Reply / Pin buttons). */
+        private JComponent[] hoverTargets = new JComponent[0];
+        private boolean hovered;
+        /** Name row pieces, refreshed when display names arrive (null for consecutive cards). */
+        private JLabel nameLbl;
+        private JLabel youLbl;
+        private AvatarComponent avatar;
+        private JLabel roleTag;
+        private Component roleGap;
 
         MessageCard(String sender, String text, String time, boolean aes, ReplyReference reply, boolean consecutive) {
             this.sender = sender;
@@ -1931,36 +2050,50 @@ public class MainHubFrame extends JFrame {
             setLayout(new BorderLayout(12, 4));
             setBackground(ThemeColors.BG_CHAT);
             setBorder(BorderFactory.createEmptyBorder(consecutive ? 2 : 8, 8, 2, 8));
-            setMaximumSize(new Dimension(Integer.MAX_VALUE, 420));
+            // No fixed height cap (see getMaximumSize): a capped card clipped long messages,
+            // which then painted outside their box and flickered on hover.
 
             JPanel contentBox = new JPanel();
             contentBox.setLayout(new BoxLayout(contentBox, BoxLayout.Y_AXIS));
             contentBox.setOpaque(false);
 
             if (!consecutive) {
-                AvatarComponent avatar = new AvatarComponent(sender, 38, null, false);
+                avatar = new AvatarComponent(sender, 38, null, false);
                 add(avatar, BorderLayout.WEST);
 
-                JPanel metaRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+                // BoxLayout (not FlowLayout, which adds a leading gap) keeps the name flush with the text.
+                JPanel metaRow = new JPanel();
+                metaRow.setLayout(new BoxLayout(metaRow, BoxLayout.X_AXIS));
                 metaRow.setOpaque(false);
+                metaRow.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-                JLabel nameLbl = new JLabel(memberNames.getOrDefault(sender, sender));
+                nameLbl = new JLabel();
                 nameLbl.setFont(ThemeColors.FONT_BOLD);
                 nameLbl.setForeground(sender.equalsIgnoreCase(session.username) ? ThemeColors.ACCENT_PRIMARY : ThemeColors.TEXT_PRIMARY);
+                youLbl = new JLabel(" (you)");
+                youLbl.setFont(ThemeColors.FONT_MUTED);
+                youLbl.setForeground(ThemeColors.TEXT_MUTED);
+                youLbl.setVisible(sender.equalsIgnoreCase(session.username));
+                refreshIdentity();
 
-                String role = sender.equalsIgnoreCase("admin") ? "MOD" : "STUDENT";
-                JLabel roleTag = new JLabel(" " + role + " ");
+                // MOD badge from the sender's real role (was hard-coded to the username "admin").
+                roleTag = new JLabel(" MOD ");
                 roleTag.setFont(new Font("Dialog", Font.BOLD, 9));
                 roleTag.setForeground(ThemeColors.TEXT_DARK);
                 roleTag.setOpaque(true);
-                roleTag.setBackground(role.equals("MOD") ? ThemeColors.BADGE_MOD : ThemeColors.BADGE_STUDENT);
+                roleTag.setBackground(ThemeColors.BADGE_MOD);
+                roleGap = Box.createHorizontalStrut(8);
 
                 JLabel timeLbl = new JLabel(time);
                 timeLbl.setFont(ThemeColors.FONT_MUTED);
                 timeLbl.setForeground(ThemeColors.TEXT_MUTED);
 
                 metaRow.add(nameLbl);
-                if (role.equals("MOD")) metaRow.add(roleTag);
+                metaRow.add(youLbl);
+                metaRow.add(roleGap);
+                metaRow.add(roleTag);
+                refreshIdentity();
+                metaRow.add(Box.createHorizontalStrut(8));
                 metaRow.add(timeLbl);
 
                 if (aes) {
@@ -1970,11 +2103,13 @@ public class MainHubFrame extends JFrame {
                     aesPill.setForeground(ThemeColors.STATUS_ONLINE);
                     aesPill.setOpaque(true);
                     aesPill.setBackground(ThemeColors.BG_INPUT);
+                    metaRow.add(Box.createHorizontalStrut(8));
                     metaRow.add(aesPill);
                 }
 
                 // Hover actions (Reply / Pin)
-                actionBox = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+                actionBox = new JPanel();
+                actionBox.setLayout(new BoxLayout(actionBox, BoxLayout.X_AXIS));
                 actionBox.setOpaque(false);
                 actionBox.setVisible(false);
 
@@ -1985,20 +2120,32 @@ public class MainHubFrame extends JFrame {
                 JButton pinBtn = new JButton("Pin to Room");
                 styleHoverAction(pinBtn);
                 pinBtn.addActionListener(e -> pinMessage(sender, text, time));
+                // Pinning is moderator-only on the server, so don't offer it to students.
+                pinBtn.setVisible(isModerator(session.username));
 
                 actionBox.add(replyBtn);
+                actionBox.add(Box.createHorizontalStrut(4));
                 actionBox.add(pinBtn);
+                metaRow.add(Box.createHorizontalStrut(12));
                 metaRow.add(actionBox);
+                metaRow.add(Box.createHorizontalGlue());
+                // Reserve the row height the hover buttons need, so showing them never makes
+                // the message jump down (part of the hover "glitch").
+                int rowHeight = Math.max(metaRow.getPreferredSize().height, actionBox.getPreferredSize().height);
+                metaRow.setPreferredSize(new Dimension(metaRow.getPreferredSize().width, rowHeight));
+                metaRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, rowHeight));
+                hoverTargets = new JComponent[] { replyBtn, pinBtn };
 
                 contentBox.add(metaRow);
 
                 if (reply != null) {
                     contentBox.add(Box.createVerticalStrut(2));
                     JLabel quoteLbl = new JLabel("<html><div style='border-left:3px solid #5865F2; padding-left:8px; color:#949BA4;'>"
-                        + "<b style='color:#5865F2;'>" + escapeHtml(reply.sender) + "</b> "
+                        + "<b style='color:#5865F2;'>" + escapeHtml(displayNameFor(reply.sender)) + "</b> "
                         + escapeHtml(reply.snippet) + "</div></html>");
                     quoteLbl.setFont(ThemeColors.FONT_MUTED);
-                    quoteLbl.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+                    quoteLbl.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 4));
+                    quoteLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
                     contentBox.add(quoteLbl);
                 }
             } else {
@@ -2019,13 +2166,31 @@ public class MainHubFrame extends JFrame {
             }
 
             textLabel = new JLabel();
-            contentBox.add(Box.createVerticalStrut(3));
+            // Every row in this column must share LEFT alignment: BoxLayout offsets a left-aligned
+            // label toward the middle when siblings are centred, which indented the message text.
+            textLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+            Component gap = Box.createVerticalStrut(3);
+            ((JComponent) gap).setAlignmentX(Component.LEFT_ALIGNMENT);
+            contentBox.add(gap);
             contentBox.add(textLabel);
             add(contentBox, BorderLayout.CENTER);
 
             installInteractions();
             applyTooltip();
             renderText("");
+        }
+
+        /** Shows the sender's current display name (and matching avatar initials). */
+        void refreshIdentity() {
+            if (nameLbl == null) return;
+            String display = displayNameFor(sender);
+            nameLbl.setText(display);
+            if (avatar != null) avatar.setIdentity(sender, display);
+            if (roleTag != null) {
+                boolean mod = isModerator(sender);
+                roleTag.setVisible(mod);
+                roleGap.setVisible(mod);
+            }
         }
 
         private void applyTooltip() {
@@ -2041,26 +2206,38 @@ public class MainHubFrame extends JFrame {
             button.setBorderPainted(false);
             button.setFocusPainted(false);
             button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            // No default button padding: keeps the hover row the same height as the name row.
+            button.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 4));
+            button.setMargin(new java.awt.Insets(0, 0, 0, 0));
+            button.addMouseListener(new MouseAdapter() {
+                @Override public void mouseEntered(MouseEvent e) { button.setForeground(ThemeColors.TEXT_PRIMARY); }
+                @Override public void mouseExited(MouseEvent e) { button.setForeground(ThemeColors.TEXT_MUTED); }
+            });
         }
 
+        /**
+         * Hover highlight + Reply/Pin buttons. Moving from the card onto one of its buttons fires
+         * mouseExited on the card; reacting to that hid the button under the pointer, which then
+         * re-entered the card and showed it again - an endless flicker. Only leave the hover
+         * state once the pointer is really outside the card.
+         */
         private void installInteractions() {
-            addMouseListener(new MouseAdapter() {
+            MouseAdapter hover = new MouseAdapter() {
                 @Override
                 public void mouseEntered(MouseEvent e) {
-                    actionBox.setVisible(true);
-                    setBackground(ThemeColors.BG_CARD);
-                    revalidate();
-                    repaint();
+                    setHovered(true);
                 }
 
                 @Override
                 public void mouseExited(MouseEvent e) {
-                    actionBox.setVisible(false);
-                    setBackground(ThemeColors.BG_CHAT);
-                    revalidate();
-                    repaint();
+                    java.awt.Point p = SwingUtilities.convertPoint(e.getComponent(), e.getPoint(), MessageCard.this);
+                    if (!contains(p)) setHovered(false);
                 }
+            };
+            addMouseListener(hover);
+            for (JComponent target : hoverTargets) target.addMouseListener(hover);
 
+            addMouseListener(new MouseAdapter() {
                 @Override
                 public void mousePressed(MouseEvent e) {
                     maybeShowPopup(e);
@@ -2073,6 +2250,15 @@ public class MainHubFrame extends JFrame {
             });
         }
 
+        private void setHovered(boolean value) {
+            if (hovered == value) return; // avoid needless relayouts while the mouse moves
+            hovered = value;
+            actionBox.setVisible(value);
+            setBackground(value ? ThemeColors.BG_CARD : ThemeColors.BG_CHAT);
+            actionBox.revalidate();
+            repaint();
+        }
+
         private void maybeShowPopup(MouseEvent e) {
             if (!e.isPopupTrigger()) return;
             JPopupMenu menu = new JPopupMenu();
@@ -2081,13 +2267,29 @@ public class MainHubFrame extends JFrame {
             JMenuItem pinItem = new JMenuItem("Pin to Room");
             pinItem.addActionListener(ev -> pinMessage(sender, text, time));
             menu.add(replyItem);
-            menu.add(pinItem);
+            if (isModerator(session.username)) menu.add(pinItem);
             menu.show(e.getComponent(), e.getX(), e.getY());
         }
 
         private void renderText(String query) {
-            textLabel.setText("<html><body style='width: 560px; color: #f2f3f5; font-family: Dialog; font-size: 13px;'>"
-                + highlightHtml(text, query) + "</body></html>");
+            int target = messageTextWidth();
+            String body = highlightHtml(text, query);
+            setBodyHtml(target, body);
+            // Swing's HTML engine scales CSS px (about x1.3 by default), so a CSS width does not
+            // equal on-screen pixels. Measure once and shrink so the text truly fits the target.
+            int actual = textLabel.getPreferredSize().width;
+            if (actual > target) setBodyHtml(Math.max(120, (int) ((long) target * target / actual) - 2), body);
+        }
+
+        private void setBodyHtml(int cssWidth, String body) {
+            textLabel.setText("<html><body style='width: " + cssWidth + "px; color: #f2f3f5; font-family: Dialog; font-size: 13px;'>"
+                + body + "</body></html>");
+        }
+
+        /** Grow to fit the whole message; BoxLayout would otherwise stretch or clip the card. */
+        @Override
+        public Dimension getMaximumSize() {
+            return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
         }
 
         /** Applies the Ctrl+F query; returns true when this card contains a hit. */
@@ -2098,12 +2300,69 @@ public class MainHubFrame extends JFrame {
         }
     }
 
+    /**
+     * On-screen width for message body text: the visible chat width minus the avatar column
+     * (~100px from the feed's left edge to the text) and right padding (~24px), plus a safety
+     * margin, clamped to a comfortable reading measure.
+     */
+    private int messageTextWidth() {
+        int viewport = chatScrollPane.getViewport().getWidth();
+        if (viewport <= 0) return 560; // not laid out yet; corrected on the first resize event
+        return Math.max(180, Math.min(760, viewport - 150));
+    }
+
+    /** Vertical-only scrolling surface: always as wide as the viewport, never wider. */
+    private static final class ScrollableFeed extends JPanel implements javax.swing.Scrollable {
+        @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+        @Override public int getScrollableUnitIncrement(java.awt.Rectangle r, int orientation, int direction) { return 24; }
+        @Override public int getScrollableBlockIncrement(java.awt.Rectangle r, int orientation, int direction) {
+            return Math.max(24, r.height - 48);
+        }
+        @Override public boolean getScrollableTracksViewportWidth() { return true; }
+        @Override public boolean getScrollableTracksViewportHeight() {
+            return getParent() != null && getPreferredSize().height < getParent().getHeight();
+        }
+    }
+
+    /**
+     * Best known display name for a username: our own from the session, others from the latest
+     * USER_LIST. Case-insensitive, because usernames are case-insensitive on the server.
+     */
+    private boolean isModerator(String username) {
+        if (username == null) return false;
+        if (username.equalsIgnoreCase(session.username)) {
+            return ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(session.role);
+        }
+        for (Map.Entry<String, String> entry : memberRoles.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(username)) {
+                return ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(entry.getValue());
+            }
+        }
+        return false;
+    }
+
+    private String displayNameFor(String username) {
+        if (username == null) return "";
+        if (username.equalsIgnoreCase(session.username) && session.displayName != null
+                && !session.displayName.isBlank()) {
+            return session.displayName;
+        }
+        for (Map.Entry<String, String> entry : memberNames.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(username) && entry.getValue() != null && !entry.getValue().isBlank()) {
+                return entry.getValue();
+            }
+        }
+        return username;
+    }
+
     private void renderChatMessageCard(String sender, String message, String time, boolean isAes,
                                        String replyWire, boolean fromHistory) {
-        boolean isConsecutive = !fromHistory && sender.equalsIgnoreCase(lastSender);
+        ReplyReference reply = ReplyReference.fromWire(replyWire);
+        // A reply always gets its own header: collapsed ("consecutive") cards have no room for
+        // the quoted message, which is why the sender never saw their own reply quote.
+        boolean isConsecutive = !fromHistory && reply == null && sender.equalsIgnoreCase(lastSender);
         lastSender = sender;
 
-        ReplyReference reply = ReplyReference.fromWire(replyWire);
         MessageCard card = new MessageCard(sender, message, time, isAes, reply, isConsecutive);
         card.applyHighlight(activeSearchQuery);
         messageCards.add(card);
@@ -2161,17 +2420,136 @@ public class MainHubFrame extends JFrame {
         appendCard(card);
     }
 
-    private void renderFileVaultCard(String room, String filename, long size, String uploader, String sha256) {
+    private static String fileKey(String room, String filename) {
+        return room.toLowerCase(java.util.Locale.ROOT) + "\n" + filename;
+    }
+
+    /**
+     * A shared file shown like a chat message: avatar, name, (you) and time on top, the file
+     * card underneath. Gives consecutive files the same breathing room as messages and says who
+     * shared each one.
+     */
+    private class FileShareRow extends JPanel {
+        private static final long serialVersionUID = 1L;
+        final TransferCard card;
+        private final String uploader;
+        private final JLabel nameLbl = new JLabel();
+        private final AvatarComponent avatar;
+
+        FileShareRow(String uploader, String time, TransferCard card) {
+            this.card = card;
+            this.uploader = uploader;
+            setLayout(new BorderLayout(12, 4));
+            setBackground(ThemeColors.BG_CHAT);
+            setBorder(BorderFactory.createEmptyBorder(8, 8, 6, 8));
+
+            avatar = new AvatarComponent(uploader, 38, null, false);
+            JPanel avatarBox = new JPanel(new BorderLayout());
+            avatarBox.setOpaque(false);
+            avatarBox.add(avatar, BorderLayout.NORTH);
+            add(avatarBox, BorderLayout.WEST);
+
+            boolean mine = uploader.equalsIgnoreCase(session.username);
+            JPanel metaRow = new JPanel();
+            metaRow.setLayout(new BoxLayout(metaRow, BoxLayout.X_AXIS));
+            metaRow.setOpaque(false);
+            metaRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+            nameLbl.setFont(ThemeColors.FONT_BOLD);
+            nameLbl.setForeground(mine ? ThemeColors.ACCENT_PRIMARY : ThemeColors.TEXT_PRIMARY);
+            metaRow.add(nameLbl);
+            if (mine) {
+                JLabel you = new JLabel(" (you)");
+                you.setFont(ThemeColors.FONT_MUTED);
+                you.setForeground(ThemeColors.TEXT_MUTED);
+                metaRow.add(you);
+            }
+            JLabel timeLbl = new JLabel(time == null ? "" : time);
+            timeLbl.setFont(ThemeColors.FONT_MUTED);
+            timeLbl.setForeground(ThemeColors.TEXT_MUTED);
+            metaRow.add(Box.createHorizontalStrut(8));
+            metaRow.add(timeLbl);
+            metaRow.add(Box.createHorizontalGlue());
+            metaRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, metaRow.getPreferredSize().height));
+
+            JPanel content = new JPanel();
+            content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+            content.setOpaque(false);
+            card.setAlignmentX(Component.LEFT_ALIGNMENT);
+            Component gap = Box.createVerticalStrut(6);
+            ((JComponent) gap).setAlignmentX(Component.LEFT_ALIGNMENT);
+            content.add(metaRow);
+            content.add(gap);
+            content.add(card);
+            add(content, BorderLayout.CENTER);
+            refreshIdentity();
+        }
+
+        void refreshIdentity() {
+            String display = displayNameFor(uploader);
+            nameLbl.setText(display);
+            avatar.setIdentity(uploader, display);
+        }
+
+        @Override
+        public Dimension getMaximumSize() {
+            return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+        }
+    }
+
+    private void appendFileRow(String uploader, String time, TransferCard card) {
+        appendCard(new FileShareRow(uploader, time, card));
+        lastSender = uploader; // a following message from the same person continues under it
+    }
+
+    private static String nowTime() {
+        return java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"));
+    }
+
+    private void confirmDeleteFile(TransferCard card) {
+        int choice = JOptionPane.showConfirmDialog(this,
+            "Delete \"" + card.filename + "\" for everyone in " + card.room + "?\n"
+                + "It is removed from the room and the vault. This can't be undone.\n"
+                + "(Copies people already downloaded stay on their computers.)",
+            "Delete file", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice != JOptionPane.YES_OPTION) return;
+        card.markDeleting();
+        sendNioFrame(ProtocolConstants.CMD_DELETE_FILE + ProtocolConstants.DELIMITER + card.room
+            + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(card.filename));
+    }
+
+    /** A file was deleted (live FILE_REMOVED or replayed history): drop its row and vault entry. */
+    private void onFileRemoved(String room, String filename, String deletedBy) {
+        for (Component c : chatFeedPanel.getComponents()) {
+            if (c instanceof FileShareRow row && row.card.filename.equalsIgnoreCase(filename)) {
+                chatFeedPanel.remove(row);
+            }
+        }
+        allRoomFiles.removeIf(r -> r.getFilename().equalsIgnoreCase(filename));
+        refreshVaultModel();
+        uploadedLocalFiles.remove(fileKey(room, filename));
+        pendingUploadCards.remove(fileKey(room, filename));
+        String who = deletedBy.equalsIgnoreCase(session.username) ? "You" : displayNameFor(deletedBy);
+        renderSystemNotice(who + " deleted " + filename);
+        chatFeedPanel.revalidate();
+        chatFeedPanel.repaint();
+    }
+
+    private void renderFileVaultCard(String room, String filename, long size, String uploader, String sha256, String time) {
         TransferCard card = new TransferCard(filename, size, false);
         card.showFileDetails(uploader, sha256);
         card.enableDownload(() -> downloadFile(room, filename, card));
 
-        // Offer "Open File" straight away when the file is already in this user's downloads folder.
+        // Offer "Open" instead of "Download" when we already have the file: the original we
+        // uploaded this session, or a copy in this user's downloads folder.
+        File original = uploadedLocalFiles.get(fileKey(room, filename));
         File local = new File(FileTransferClient.getUserDownloadDir(session.username), filename);
-        if (local.exists()) {
+        if (original != null && original.isFile()) {
+            card.enableOpenActions(original);
+        } else if (local.exists()) {
             card.enableOpenActions(local);
         }
-        appendCard(card);
+        card.setOwnership(room, uploader);
+        appendFileRow(uploader, time, card);
     }
 
     private void renderSystemNotice(String text) {
@@ -2198,15 +2576,26 @@ public class MainHubFrame extends JFrame {
         }
     }
 
+    /** Centered "Welcome to the conversation" placeholder shown while a room has no messages. */
+    private void addEmptyRoomState() {
+        emptyRoom.setText("<html><div style='text-align:center;'><h2>Welcome to the conversation</h2>"
+            + "Drop files here or start the conversation</div></html>");
+        emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
+        emptyRoom.setHorizontalAlignment(JLabel.CENTER);
+        emptyRoom.setAlignmentX(Component.CENTER_ALIGNMENT);
+        emptyRoom.setBorder(BorderFactory.createEmptyBorder(56, 20, 28, 20));
+        chatFeedPanel.add(emptyRoom);
+    }
+
     /** Adds a card just above the bottom glue so cards keep their natural height. */
     private void appendCard(JComponent card) {
-        if (card instanceof MessageCard || card instanceof TransferCard) chatFeedPanel.remove(emptyRoom);
+        if (card instanceof MessageCard || card instanceof TransferCard || card instanceof FileShareRow) {
+            chatFeedPanel.remove(emptyRoom);
+        }
         chatFeedPanel.remove(chatFiller);
         chatFeedPanel.add(card);
         if (chatFeedPanel.getComponentCount() == 0) {
-            emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
-            emptyRoom.setBorder(BorderFactory.createEmptyBorder(28, 20, 28, 20));
-            chatFeedPanel.add(emptyRoom);
+            addEmptyRoomState();
         }
         chatFeedPanel.add(chatFiller);
         chatFeedPanel.revalidate();
@@ -2242,16 +2631,22 @@ public class MainHubFrame extends JFrame {
         private final JProgressBar progressBar = new JProgressBar(0, 100);
         private final JButton actionBtn = new JButton("Download");
         private final JButton openBtn = new JButton("Open File");
+        private final JButton deleteBtn = new JButton("Delete");
         private File localFile;
+        final String filename;
+        private String room;
+        private String uploader;
+        private boolean uploading;
+        private boolean deleteWired;
 
         TransferCard(String filename, long size, boolean upload) {
             super(10, ThemeColors.BG_CARD, ThemeColors.STATUS_ONLINE, 1);
+            this.filename = filename;
+            this.uploading = upload;
             setLayout(new BorderLayout(12, 0));
             setMaximumSize(new Dimension(Integer.MAX_VALUE, 92));
-            setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createEmptyBorder(4, 50, 4, 16),
-                BorderFactory.createEmptyBorder(8, 14, 8, 14)
-            ));
+            // Outer spacing now comes from the FileShareRow that holds this card.
+            setBorder(BorderFactory.createEmptyBorder(8, 14, 8, 14));
 
             JLabel iconLbl = new JLabel(new VectorIcon(VectorIcon.Kind.FILE, 28, ThemeColors.TEXT_MUTED));
             iconLbl.setFont(new Font("Dialog", Font.PLAIN, 28));
@@ -2303,6 +2698,21 @@ public class MainHubFrame extends JFrame {
             openBtn.setPreferredSize(new Dimension(96, 30));
             openBtn.setVisible(false);
 
+            // Quiet text button; only the uploader or a moderator sees it (see setOwnership).
+            deleteBtn.setFont(ThemeColors.FONT_MUTED);
+            deleteBtn.setForeground(ThemeColors.TEXT_MUTED);
+            deleteBtn.setContentAreaFilled(false);
+            deleteBtn.setBorderPainted(false);
+            deleteBtn.setFocusPainted(false);
+            deleteBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            deleteBtn.setToolTipText("Delete this file for everyone in the room");
+            deleteBtn.setVisible(false);
+            deleteBtn.addMouseListener(new MouseAdapter() {
+                @Override public void mouseEntered(MouseEvent e) { deleteBtn.setForeground(ThemeColors.STATUS_DANGER); }
+                @Override public void mouseExited(MouseEvent e) { deleteBtn.setForeground(ThemeColors.TEXT_MUTED); }
+            });
+
+            buttonBox.add(deleteBtn);
             buttonBox.add(openBtn);
             buttonBox.add(actionBtn);
 
@@ -2320,9 +2730,50 @@ public class MainHubFrame extends JFrame {
             });
         }
 
+        private boolean detailsShown;
+
         void showFileDetails(String uploader, String sha256) {
             String shortSha = sha256.length() > 16 ? sha256.substring(0, 16) + "…" : sha256;
-            statusLabel.setText("SHA-256: " + shortSha + " • Uploaded by " + uploader);
+            String who = uploader.equalsIgnoreCase(session.username) ? "you" : displayNameFor(uploader);
+            statusLabel.setText("SHA-256: " + shortSha + " • Uploaded by " + who);
+            statusLabel.setForeground(ThemeColors.TEXT_MUTED);
+            detailsShown = true;
+        }
+
+        /**
+         * Which room the file lives in and who shared it. The uploader and moderators get a
+         * Delete button (the server enforces the same rule); never while still uploading.
+         */
+        void setOwnership(String room, String uploader) {
+            this.room = room;
+            this.uploader = uploader;
+            boolean allowed = uploader != null && (uploader.equalsIgnoreCase(session.username)
+                || ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(session.role));
+            deleteBtn.setVisible(allowed && !uploading);
+            if (allowed && !deleteWired) {
+                deleteWired = true;
+                deleteBtn.addActionListener(e -> confirmDeleteFile(this));
+            }
+            revalidate();
+            repaint();
+        }
+
+        void markDeleting() {
+            deleteBtn.setEnabled(false);
+            statusLabel.setText("Deleting…");
+        }
+
+        /** Our own upload finished and was verified: no download needed, just Open the original. */
+        void uploadSucceeded(File original) {
+            uploading = false;
+            if (room != null) setOwnership(room, uploader);
+            progressBar.setVisible(false);
+            if (!detailsShown) { // FILE_ADDED may already have filled in the hash
+                statusLabel.setText("Uploaded by you • SHA-256 verified");
+                statusLabel.setForeground(ThemeColors.TEXT_MUTED);
+            }
+            setBorderColor(ThemeColors.STATUS_ONLINE);
+            enableOpenActions(original);
         }
 
         void setProgress(long transferred, long total) {
@@ -2347,9 +2798,20 @@ public class MainHubFrame extends JFrame {
             repaint();
         }
 
+        private boolean openWired;
+
+        /** We have the file locally: a single primary "Open" button replaces "Download". */
         void enableOpenActions(File file) {
             this.localFile = file;
+            actionBtn.setVisible(false);
+            openBtn.setText("Open");
+            openBtn.setForeground(ThemeColors.TEXT_PRIMARY);
+            openBtn.setBackground(ThemeColors.STATUS_ONLINE);
+            openBtn.setToolTipText(file.getAbsolutePath());
+            openBtn.setPreferredSize(new Dimension(100, 30));
             openBtn.setVisible(true);
+            if (openWired) { revalidate(); repaint(); return; }
+            openWired = true;
             openBtn.addActionListener(e -> {
                 if (localFile != null) {
                     openFile(localFile);
@@ -2399,9 +2861,39 @@ public class MainHubFrame extends JFrame {
         body.add(Box.createVerticalStrut(16));
         JLabel name = new JLabel("Display name"); body.add(name);
         JTextField display = new JTextField(session.displayName, 30); name.setLabelFor(display); display.setFont(ThemeColors.FONT_BODY);
+        display.setBackground(ThemeColors.BG_INPUT); display.setForeground(ThemeColors.TEXT_PRIMARY);
+        display.setCaretColor(ThemeColors.TEXT_PRIMARY);
+        display.setBorder(BorderFactory.createCompoundBorder(
+            BorderFactory.createLineBorder(ThemeColors.BORDER_SUBTLE), BorderFactory.createEmptyBorder(6, 8, 6, 8)));
         display.setMaximumSize(new Dimension(Integer.MAX_VALUE, 36)); body.add(display);
         body.add(Box.createVerticalStrut(12)); body.add(new JLabel("Study status"));
         JComboBox<String> status = new JComboBox<>(new String[]{"Available", "Focusing / Do Not Disturb", "In Lab"});
+        // Explicit dark styling: the inherited defaults rendered light text on a white box.
+        // The Windows look-and-feel ignores combo background colours, so use the Basic UI.
+        status.setUI(new javax.swing.plaf.basic.BasicComboBoxUI() {
+            @Override
+            protected JButton createArrowButton() {
+                JButton arrow = new javax.swing.plaf.basic.BasicArrowButton(javax.swing.SwingConstants.SOUTH,
+                    ThemeColors.BG_INPUT, ThemeColors.BG_INPUT, ThemeColors.TEXT_MUTED, ThemeColors.BG_INPUT);
+                arrow.setBorder(BorderFactory.createEmptyBorder());
+                return arrow;
+            }
+        });
+        status.setBorder(BorderFactory.createLineBorder(ThemeColors.BORDER_SUBTLE));
+        status.setBackground(ThemeColors.BG_INPUT); status.setForeground(ThemeColors.TEXT_PRIMARY);
+        status.setFont(ThemeColors.FONT_BODY);
+        status.setRenderer(new javax.swing.DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(javax.swing.JList<?> list, Object value, int index,
+                                                          boolean isSelected, boolean cellHasFocus) {
+                super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+                list.setBackground(ThemeColors.BG_INPUT);
+                setBackground(isSelected && index >= 0 ? ThemeColors.ACCENT_PRIMARY : ThemeColors.BG_INPUT);
+                setForeground(ThemeColors.TEXT_PRIMARY);
+                setBorder(BorderFactory.createEmptyBorder(5, 8, 5, 8));
+                return this;
+            }
+        });
         for (int i = 0; i < ProtocolConstants.SELECTABLE_STATUSES.length; i++) if (currentStatus.equals(ProtocolConstants.SELECTABLE_STATUSES[i])) status.setSelectedIndex(i);
         status.setMaximumSize(new Dimension(Integer.MAX_VALUE, 36)); body.add(status);
         JLabel error = new JLabel(" "); error.setForeground(ThemeColors.STATUS_DANGER); body.add(error);
@@ -2484,7 +2976,7 @@ public class MainHubFrame extends JFrame {
     // =========================================================================
     // CUSTOM RENDERERS FOR SIDEBARS
     // =========================================================================
-    private static class MemberCellRenderer extends JPanel implements ListCellRenderer<MemberItem> {
+    private class MemberCellRenderer extends JPanel implements ListCellRenderer<MemberItem> {
 
         private static final long serialVersionUID = 1L;
         private final AvatarComponent avatar = new AvatarComponent("?", 28);
@@ -2522,7 +3014,12 @@ public class MainHubFrame extends JFrame {
         @Override
         public Component getListCellRendererComponent(JList<? extends MemberItem> list, MemberItem item, int index, boolean isSelected, boolean cellHasFocus) {
             setBackground(isSelected ? ThemeColors.BG_HOVER : ThemeColors.BG_PANEL);
-            nameLbl.setText(item.displayName);
+            avatar.setIdentity(item.username, item.displayName);
+            boolean self = item.username.equalsIgnoreCase(session.username);
+            // Plain text for others; for ourselves add a muted "(you)" tag.
+            nameLbl.setText(self
+                ? "<html>" + escapeHtml(item.displayName) + " <span style='color:#949BA4; font-weight:normal;'>(you)</span></html>"
+                : item.displayName);
             nameLbl.setForeground(ThemeColors.TEXT_PRIMARY);
 
             Color dotColor;

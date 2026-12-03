@@ -6,7 +6,19 @@ import java.util.*;
 /** Active physical IPv4 interfaces, refreshed so Wi-Fi changes do not require a restart. */
 public final class LanAddresses {
     private LanAddresses() {}
-    public record Adapter(Inet4Address address, InetAddress broadcast, String name) {}
+    public record Adapter(Inet4Address address, InetAddress broadcast, String name, int prefixLength) {
+        /** True when {@code ip} is on this adapter's IPv4 subnet. */
+        public boolean contains(String ip) {
+            try {
+                InetAddress other = InetAddress.getByName(ip);
+                if (!(other instanceof Inet4Address) || prefixLength <= 0 || prefixLength > 32) return false;
+                int mask = prefixLength == 32 ? -1 : ~((1 << (32 - prefixLength)) - 1);
+                return (toInt(address) & mask) == (toInt((Inet4Address) other) & mask);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+    }
 
     private static final List<String> VIRTUAL_ADAPTER_TOKENS = List.of(
         "vethernet", "hyper-v", "wsl", "virtualbox", "vbox",
@@ -26,7 +38,7 @@ public final class LanAddresses {
                 for (InterfaceAddress entry : nic.getInterfaceAddresses()) {
                     if (entry.getAddress() instanceof Inet4Address ip && !ip.isLoopbackAddress()
                             && !ip.isLinkLocalAddress()) {
-                        Adapter adapter = new Adapter(ip, entry.getBroadcast(), nic.getDisplayName());
+                        Adapter adapter = new Adapter(ip, entry.getBroadcast(), nic.getDisplayName(), entry.getNetworkPrefixLength());
                         if (virtualSwitch) {
                             virtualFallback.add(adapter);
                         } else {
@@ -53,6 +65,17 @@ public final class LanAddresses {
         String name = a.name().toLowerCase(Locale.ROOT);
         boolean wifi = name.contains("wi-fi") || name.contains("wifi") || name.contains("wireless") || name.contains("wlan");
         return (a.address().isSiteLocalAddress() ? 0 : 4) + (wifi ? 0 : 1);
+    }
+
+    /** True when {@code ip} shares a subnet with one of this machine's active LAN adapters. */
+    public static boolean onLocalSubnet(String ip) {
+        for (Adapter adapter : active()) if (adapter.contains(ip)) return true;
+        return false;
+    }
+
+    private static int toInt(Inet4Address ip) {
+        byte[] b = ip.getAddress();
+        return ((b[0] & 0xFF) << 24) | ((b[1] & 0xFF) << 16) | ((b[2] & 0xFF) << 8) | (b[3] & 0xFF);
     }
 
     public static String preferredAddress() {

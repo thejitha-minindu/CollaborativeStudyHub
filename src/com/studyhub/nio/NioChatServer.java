@@ -270,6 +270,7 @@ public class NioChatServer {
                 if (parts.length >= 2 && ctx.isAuthenticated()) {
                     String oldRoom = ctx.getCurrentRoom();
                     String newRoom = parts[1].trim();
+                    if (!requireExistingRoom(ctx, newRoom)) break;
                     ctx.setCurrentRoom(newRoom);
                     registry.switchRoom(ctx.getUsername(), newRoom);
 
@@ -287,7 +288,7 @@ public class NioChatServer {
                 break;
 
             case ProtocolConstants.CMD_HISTORY:
-                if (parts.length >= 2 && ctx.isAuthenticated()) {
+                if (parts.length >= 2 && ctx.isAuthenticated() && requireExistingRoom(ctx, parts[1].trim())) {
                     sendHistoryBatch(ctx, parts[1].trim());
                 }
                 break;
@@ -295,6 +296,11 @@ public class NioChatServer {
             case ProtocolConstants.CMD_CREATE_ROOM:
                 if (parts.length >= 2 && ctx.isAuthenticated()) {
                     String room = parts[1].trim();
+                    if (!room.matches(ProtocolConstants.ROOM_NAME_REGEX)) {
+                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+                            + "Room names use # followed by up to 32 letters, digits, - or _.");
+                        break;
+                    }
                     String topic = parts.length >= 3 ? DataPersistenceManager.decodeField(parts[2].trim()) : "";
                     boolean created = registry.createRoom(room, topic);
                     broadcastRoomList();
@@ -309,6 +315,12 @@ public class NioChatServer {
             case ProtocolConstants.CMD_SET_TOPIC:
                 if (parts.length >= 3 && ctx.isAuthenticated()) {
                     String room = parts[1].trim();
+                    if (!isModerator(ctx)) {
+                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+                            + "Only moderators can change a room topic.");
+                        break;
+                    }
+                    if (!requireExistingRoom(ctx, room)) break;
                     String topic = DataPersistenceManager.decodeField(parts[2].trim());
                     registry.setRoomTopic(room, topic);
                     broadcastRoomList();
@@ -320,13 +332,15 @@ public class NioChatServer {
                     String room = parts[1].trim();
                     String payload = parts.length >= 3 ? parts[2].trim() : "";
                     String role = ctx.getRole();
-                    boolean moderator = ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(role);
 
-                    if (!payload.isEmpty() && !moderator) {
+                    // Pinning AND clearing (empty payload) are both moderator-only actions.
+                    if (!isModerator(ctx)) {
                         sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
-                            + "Only moderators can pin messages to a room.");
+                            + (payload.isEmpty() ? "Only moderators can unpin a room message."
+                                                 : "Only moderators can pin messages to a room."));
                         break;
                     }
+                    if (!requireExistingRoom(ctx, room)) break;
 
                     registry.setRoomPinned(room, payload);
                     broadcastToRoom(room, ProtocolConstants.EVT_PINNED + ProtocolConstants.DELIMITER + room
@@ -344,6 +358,7 @@ public class NioChatServer {
             case ProtocolConstants.CMD_MSG:
                 if (parts.length >= 4 && ctx.isAuthenticated()) {
                     String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
                     String encFlag = parts[2].trim();
                     // Trailing field is the optional reply reference ("sender|snippet|time", escaped).
                     boolean hasReplyRef = parts.length >= 5;
@@ -388,6 +403,46 @@ public class NioChatServer {
                             });
                         }
                     }
+                }
+                break;
+
+            case ProtocolConstants.CMD_DELETE_FILE:
+                if (parts.length >= 3 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    String filename = DataPersistenceManager.decodeField(parts[2]);
+                    if (!requireExistingRoom(ctx, room)) break;
+                    SharedFileRecord record = registry.findFile(room, filename);
+                    if (record == null) {
+                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+                            + filename + " is no longer in this room.");
+                        break;
+                    }
+                    // Only the person who shared the file, or a moderator, may delete it.
+                    if (!isModerator(ctx) && !record.getUploader().equalsIgnoreCase(ctx.getUsername())) {
+                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+                            + "Only the uploader or a moderator can delete " + record.getFilename() + ".");
+                        break;
+                    }
+                    registry.removeFileRecord(record);
+                    java.io.File stored = new java.io.File(new java.io.File(NetworkConfig.SHARED_STORAGE_DIR,
+                        com.studyhub.transfer.FileNameUtils.roomDirName(room)), record.getStoredFilename());
+                    String outcome = "Deleted " + stored.getPath();
+                    try {
+                        java.nio.file.Files.deleteIfExists(stored.toPath());
+                    } catch (IOException e) {
+                        // e.g. still open by a running download on Windows; it is already unlisted.
+                        outcome = "Unlisted; stored file could not be removed yet: " + e.getMessage();
+                    }
+                    String escapedName = DataPersistenceManager.encodeField(record.getFilename());
+                    broadcastToRoom(room, ProtocolConstants.EVT_FILE_REMOVED + ProtocolConstants.DELIMITER + room
+                        + ProtocolConstants.DELIMITER + escapedName + ProtocolConstants.DELIMITER + ctx.getUsername());
+                    // Append-only history: record the removal so replays hide the earlier file card.
+                    persistence.appendHistory(room, new DataPersistenceManager.HistoryEntry(
+                        ProtocolConstants.HIST_FILE_REMOVED, LocalTime.now().format(TIME_FMT), ctx.getUsername(),
+                        ctx.getRole(), ProtocolConstants.ENC_PLAIN, escapedName, ""));
+                    telemetrySink.accept(new PacketLogEvent(PacketLogEvent.Module.NIO_SELECTOR,
+                        PacketLogEvent.Direction.TX, "File Deleted",
+                        "Room: " + room + " | " + record.getFilename() + " by " + ctx.getUsername() + " | " + outcome));
                 }
                 break;
 
@@ -495,6 +550,21 @@ public class NioChatServer {
                 + DataPersistenceManager.encodeField(record.getUploader()) + ProtocolConstants.DELIMITER
                 + DataPersistenceManager.encodeField(record.getTimestamp()));
         }
+    }
+
+    private static boolean isModerator(ClientChannelContext ctx) {
+        return ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(ctx.getRole());
+    }
+
+    /**
+     * Rooms come from the client, so never trust them: an unknown name would otherwise create
+     * a phantom room with its own transcript file. Tells the client and returns false if missing.
+     */
+    private boolean requireExistingRoom(ClientChannelContext ctx, String room) {
+        if (persistence.hasRoom(room)) return true;
+        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+            + "Room " + room + " does not exist.");
+        return false;
     }
 
     /** Re-joins the fields of a frame that were split by the protocol delimiter. */

@@ -16,7 +16,12 @@ if exist "%JAVA_HOME%\bin\javac.exe" (
 )
 
 if not exist out mkdir out
-dir /s /b src\*.java > sources.txt
+rem Quote each path (and use forward slashes) so folders containing spaces,
+rem such as C:\Users\First Last\..., are passed to javac as single arguments.
+(for /r src %%f in (*.java) do (
+    set "SRC=%%f"
+    echo "!SRC:\=/!"
+)) > sources.txt
 "%JAVAC_CMD%" --release 17 -encoding UTF-8 -d out @sources.txt
 set COMPILE_STATUS=%ERRORLEVEL%
 del sources.txt

@@ -12,7 +12,7 @@ Both laptops need a full **JDK 17 or newer** (including `javac` and `keytool`) a
 4. On **Laptop A**, choose **Host a Workspace**, enter a name such as **CS Networking Study Group**, choose **Create Account**, and enter your display name, username, and password. **Host & Create Account** starts all services in the background and signs you in. Existing members can use **Host & Sign In**. You can also start the host separately with **Start Workspace** before signing in.
 5. On **Laptop B**, stay on **Join a Workspace**. Within a few seconds, select Laptop A's workspace card, then create an account or sign in to an account on **that host**. Cards show workspace name, reachable host IPv4, online count, and an active indicator.
 6. If no card appears, on Laptop A click **Invite to workspace → Copy Address**. On Laptop B choose **Connect with IP Address**, paste that IPv4 (for example `192.168.1.42`), and sign in. Every service uses this selected address; the client does not fall back to localhost.
-7. Open the same room on both laptops. Send a message, type to see the other member's indicator, upload a file using **Share File** or drag and drop, then download it on the other laptop. Keep Laptop A's app running while hosting; signing out leaves its host online until the app exits.
+7. Open the same room on both laptops. Send a message, type to see the other member's indicator, upload a file using **Share File** or drag and drop, then download it on the other laptop. The uploader sees **Open** instead of Download, and the uploader or a moderator can **Delete** a shared file for everyone (copies already downloaded stay on people's computers). Keep Laptop A's app running while hosting; signing out leaves its host online until the app exits.
 
 Accounts belong to the host workspace. Usernames use 3–24 letters, digits, underscores, or periods; new passwords need at least 6 characters. Sign In never silently creates an unknown account. Display names and study status can be changed in **Settings**. Settings also opens your Downloads folder, connection security details, or the workspace switcher.
 
@@ -45,6 +45,8 @@ This is **host-managed workspace encryption**, not independently verified end-to
 | `shared_storage/` | Host's room files |
 | `downloads/<username>/` | Client downloads with integrity verification and duplicate-safe filenames |
 | `~/.studyhub/known_hosts.properties` | Client TOFU certificate pins |
+
+To clear a workspace, stop the host and run **`reset_workspace.bat`**. It offers: chat messages only; messages and shared files; everything (accounts, rooms and pins too, so the default rooms and built-in accounts return); or your `downloads/` copies only. It asks you to type `YES`, refuses while a StudyHub server is running, and never touches `certs/`.
 
 Keep the host's `certs/`, `data/`, and `shared_storage/` together when backing up a workspace. Runtime data, keys, downloads, logs, and compiled classes are ignored by Git.
 
@@ -83,20 +85,18 @@ Each host process exposes wildcard listeners on TCP **9443, 9000, 9005** and UDP
 ## Build and verify
 
 ```text
-build.bat
-# or: bash build.sh
-java -cp out com.studyhub.test.VerifyIntegrationTest
+run_tests.bat
+# or: bash run_tests.sh
 ```
 
-The dependency-free headless suite starts a real server on the original ports and exits nonzero on failure. It checks discovery's non-loopback IPv4 when available, TLS and authentication, file upload/download and tamper rejection, NIO fragmentation and history, thread-pool HTTP work, persistence, a separate fresh client process without `certs/`, correct saved fingerprints, rejection of changed/expired/wrong-identity certificates, cross-member decryption, live two-member chat/typing/profile updates, and large network frames. Test TOFU pins and temporary certificate fixtures stay under `build/`; the test uses the preferred LAN IPv4 when available. Run with all required ports free. Tests create evaluation records/files in the host's ignored runtime folders; use a disposable repository copy for a pristine workspace.
+The dependency-free headless suite starts a real server on the original ports and exits nonzero on failure. It checks discovery's non-loopback IPv4 when available, TLS and authentication, file upload/download and tamper rejection, NIO fragmentation and history, thread-pool HTTP work, persistence, a separate fresh client process without `certs/`, correct saved fingerprints, rejection of changed/expired/wrong-identity certificates, cross-member decryption, live two-member chat/typing/profile updates, and large network frames. Test TOFU pins and temporary certificate fixtures stay under `build/`; the test uses the preferred LAN IPv4 when available. Run with all required ports free, so close any running StudyHub host first. The script builds the project, runs the offline `DiscoveryGroupingTest` (one card per host even when it is heard through several adapters or a VPN), then runs `VerifyIntegrationTest` and `ServerLifecycleTest` inside a fresh `build/test-workspace/`, so test accounts, rooms such as `#persist-…`, the large-frame message and test uploads never reach your real `data/` and `shared_storage/`. Started directly from the repository folder, both suites refuse to run; pass `-Dstudyhub.allowRealWorkspace=true` only if you really want them to write there.
 
 For graphical layout and interaction checks on a desktop:
 
 ```text
 java -cp out com.studyhub.test.UiSmokeTest
-java -cp out com.studyhub.test.ServerLifecycleTest
 ```
 
-This opens and closes test windows, verifies onboarding/defaults, IP validation, hidden diagnostics, shortcut activation, all five tabs, and tamper-state reset, and writes rendered previews to `build/ui-review/`. It does not host a server or require seeded credentials. `ServerLifecycleTest` separately checks port-conflict rollback, successful embedded-host retry, discovery of the chosen workspace name, TLS sign-in, repeated-start idempotence, and shutdown.
+This opens and closes test windows, verifies onboarding/defaults, IP validation, hidden diagnostics, shortcut activation, all five tabs, and tamper-state reset, and writes rendered previews to `build/ui-review/`. It does not host a server or require seeded credentials, so it runs from the repository folder. `ServerLifecycleTest` (run by `run_tests`) separately checks port-conflict rollback, successful embedded-host retry, discovery of the chosen workspace name, TLS sign-in, repeated-start idempotence, and shutdown.
 
 Compilation targets Java 17 using only JDK APIs. Passing a same-machine or isolated-network suite does not by itself prove a router/firewall path between two physical laptops; perform the two-laptop steps above on the actual Wi-Fi before an evaluation.

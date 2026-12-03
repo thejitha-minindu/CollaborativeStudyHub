@@ -38,11 +38,13 @@ public class LoginDiscoveryDialog extends JDialog {
     private final JPasswordField confirm = new JPasswordField();
     private final JPanel nameRow = row("Display name", displayName);
     private final JPanel confirmRow = row("Confirm password", confirm);
-    private final JLabel status = new JLabel("Choose a workspace to continue.");
+    private final JLabel status = new JLabel(" ");
     private final JLabel hostAddress = new JLabel("Your Wi-Fi address will appear here.");
     private final PillButton primary = new PillButton("Sign In");
-    private final PillButton signIn = secondary("Sign In");
-    private final PillButton create = secondary("Create Account");
+    // Mode toggles are worded differently from the primary button so "Sign In" appears only once.
+    private final PillButton signIn = secondary("I have an account");
+    private final PillButton create = secondary("New account");
+    private final PillButton copyAddress = secondary("Copy Address");
     private final Radar radar = new Radar();
     private final Timer animation = new Timer(65, e -> radar.advance());
 
@@ -110,7 +112,12 @@ public class LoginDiscoveryDialog extends JDialog {
         manualButton.addActionListener(e -> {
             manual = !manual; manualRow.setVisible(manual);
             if (manual) { address.setText(selectedHost); address.requestFocusInWindow(); }
-            join.revalidate();
+            join.revalidate(); updatePrimary();
+        });
+        address.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            public void insertUpdate(javax.swing.event.DocumentEvent e) { updatePrimary(); }
+            public void removeUpdate(javax.swing.event.DocumentEvent e) { updatePrimary(); }
+            public void changedUpdate(javax.swing.event.DocumentEvent e) { updatePrimary(); }
         });
         join.add(Box.createVerticalStrut(8)); join.add(manualButton); join.add(manualRow);
         workspaceModes.addTab("Join a Workspace", join);
@@ -118,16 +125,17 @@ public class LoginDiscoveryDialog extends JDialog {
         JPanel host = column(); host.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
         workspaceName.setText(StudyHubClientMain.hostedWorkspaceName() == null ? "My Study Group" : StudyHubClientMain.hostedWorkspaceName());
         host.add(row("Workspace name", workspaceName));
-        host.add(label("Invite friends on the same Wi-Fi. Keep this app open while hosting.", ThemeColors.FONT_MUTED));
+        host.add(label("Fill in your account below, then press Host. Keep this app open while hosting.", ThemeColors.FONT_MUTED));
         host.add(Box.createVerticalStrut(12));
         JPanel hostActions = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0)); hostActions.setOpaque(false);
-        PillButton start = secondary("Start Workspace");
+        // The big button below is THE primary action; this is the optional "host now, sign in later" path.
+        PillButton start = secondary("Start without signing in");
         start.setIcon(new VectorIcon(VectorIcon.Kind.WIFI, 16, ThemeColors.TEXT_PRIMARY));
         start.addActionListener(e -> startHosting());
-        PillButton copy = secondary("Copy Address");
-        copy.addActionListener(e -> copyHostAddress());
+        copyAddress.addActionListener(e -> copyHostAddress());
+        copyAddress.setVisible(StudyHubClientMain.hostedWorkspaceName() != null); // only useful once hosting
         hostActions.setAlignmentX(0); hostActions.setMaximumSize(new Dimension(Integer.MAX_VALUE, 36));
-        hostActions.add(start); hostActions.add(copy); host.add(hostActions);
+        hostActions.add(start); hostActions.add(copyAddress); host.add(hostActions);
         host.add(Box.createVerticalStrut(12)); hostAddress.setFont(ThemeColors.FONT_BODY); hostAddress.setAlignmentX(0); hostAddress.setMaximumSize(new Dimension(Integer.MAX_VALUE, 28)); host.add(hostAddress);
         workspaceModes.addTab("Host a Workspace", host);
         workspaceModes.setUI(new WorkspaceTabsUI());
@@ -171,7 +179,14 @@ public class LoginDiscoveryDialog extends JDialog {
         updatePrimary(); revalidate();
     }
     private void updatePrimary() {
-        primary.setText((workspaceModes.getSelectedIndex() == 1 ? "Host & " : "") + (registering ? "Create Account" : "Sign In"));
+        boolean hostTab = workspaceModes.getSelectedIndex() == 1;
+        boolean alreadyHosting = StudyHubClientMain.hostedWorkspaceName() != null;
+        // On the Join tab nothing can succeed until a workspace (or a manual IP) is chosen,
+        // so say that on the button itself instead of in small text after a failed click.
+        boolean ready = hostTab || (manual ? !address.getText().trim().isEmpty() : !selectedHost.isEmpty());
+        primary.setEnabled(ready && !busy);
+        if (!ready) { primary.setText("Select a workspace above to continue"); return; }
+        primary.setText((hostTab && !alreadyHosting ? "Host & " : "") + (registering ? "Create Account" : "Sign In"));
     }
 
     private void updateHubs(List<LanDiscoveryListener.DiscoveredHub> found) {
@@ -190,7 +205,7 @@ public class LoginDiscoveryDialog extends JDialog {
                 card.setBorderColor(selected ? ThemeColors.BORDER_ACTIVE : ThemeColors.BORDER_SUBTLE);
                 card.setMaximumSize(new Dimension(Integer.MAX_VALUE, 40));
                 card.addActionListener(e -> { selectedHost = hub.hostAddress; selectedName = hub.hubName; manual = false;
-                    address.setText(selectedHost); updateHubs(hubs); status("Ready to join " + hub.hubName, false); });
+                    address.setText(selectedHost); updateHubs(hubs); updatePrimary(); status("Ready to join " + hub.hubName, false); });
                 serverList.add(card); serverList.add(Box.createVerticalStrut(6));
             }
         }
@@ -230,6 +245,7 @@ public class LoginDiscoveryDialog extends JDialog {
     private void hosted(String ip) {
         hostAddress.setText("Wi-Fi address: " + ip); selectedHost = ip;
         selectedName = StudyHubClientMain.hostedWorkspaceName(); workspaceName.setText(selectedName); workspaceName.setEditable(false);
+        copyAddress.setVisible(true); updatePrimary();
     }
     private void copyHostAddress() {
         if (StudyHubClientMain.hostedWorkspaceName() == null) { status("Start the workspace to get a shareable address.", true); return; }
@@ -292,7 +308,7 @@ public class LoginDiscoveryDialog extends JDialog {
         if (cause instanceof java.net.BindException) message = "A workspace is already using these ports. Join it or close the other host.";
         return message + (message.contains("timed out") || message.contains("refused") ? ". Check the host address and Private-network firewall rules." : "");
     }
-    private void setBusy(boolean value) { busy = value; enableChildren(getContentPane(), !value); if (!value) updateHubs(hubs); }
+    private void setBusy(boolean value) { busy = value; enableChildren(getContentPane(), !value); if (!value) { updateHubs(hubs); updatePrimary(); } }
     private static void enableChildren(Container parent, boolean value) {
         for (Component child : parent.getComponents()) { child.setEnabled(value); if (child instanceof Container c) enableChildren(c, value); }
     }

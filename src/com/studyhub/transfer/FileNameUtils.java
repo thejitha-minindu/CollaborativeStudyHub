@@ -11,6 +11,13 @@ public final class FileNameUtils {
 
     private FileNameUtils() {}
 
+    /** Folder name under shared_storage/ for a room ("#exam-prep" -> "exam-prep"). */
+    public static String roomDirName(String room) {
+        String cleaned = room == null ? "general" : room.replace("#", "");
+        cleaned = cleaned.replaceAll("[^A-Za-z0-9._\\-]", "_");
+        return cleaned.isEmpty() || cleaned.equals(".") || cleaned.equals("..") ? "general" : cleaned;
+    }
+
     /** Strips any path information so a crafted upload can never escape its room directory. */
     public static String sanitizeName(String name) {
         if (name == null || name.trim().isEmpty()) return "untitled";

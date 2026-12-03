@@ -52,6 +52,7 @@ public class VerifyIntegrationTest {
         System.out.println("       RUNNING COLLABORATIVE STUDY HUB INTEGRATION TEST SUITE         ");
         System.out.println("======================================================================");
 
+        TestWorkspace.requireIsolated("VerifyIntegrationTest");
         if (System.getProperty("studyhub.knownHosts") == null) System.setProperty("studyhub.knownHosts",
             Path.of("build", "verification-known-hosts.properties").toString());
         StudyHubServerMain server = new StudyHubServerMain();
@@ -88,6 +89,8 @@ public class VerifyIntegrationTest {
             // 8. Test Disk Persistence: registration, rooms, history replay, vault index
             System.out.println("\n[PHASE 8] Testing Disk Persistence Engine (data/users.db, rooms.db, history_*, vault_index.db)...");
             testPersistenceRegistrationRoomsHistory(uploadedFileName);
+            System.out.println("\n[PHASE 8b] File deletion: uploader/moderator only, vault, storage and history...");
+            testFileDeletion();
             System.out.println("\n[PHASE 9] LAN routing, isolated client TLS, TOFU pinning, multi-user encryption, large frames...");
             testLanReliability();
 
@@ -147,7 +150,7 @@ public class VerifyIntegrationTest {
     private static void testLanReliability() throws Exception {
         Path isolated = Files.createTempDirectory(Path.of("build"), "client-isolation-").toAbsolutePath();
         String javaExecutable = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        String classpath = Path.of("out").toAbsolutePath().toString();
+        String classpath = TestWorkspace.absoluteClasspath();
         Process child = new ProcessBuilder(javaExecutable, "-cp", classpath, "com.studyhub.test.IsolatedClientProbe", TEST_HOST)
             .directory(isolated.toFile()).redirectErrorStream(true).redirectOutput(isolated.resolve("probe.log").toFile()).start();
         boolean finished = child.waitFor(25, java.util.concurrent.TimeUnit.SECONDS);
@@ -443,6 +446,54 @@ public class VerifyIntegrationTest {
     // =========================================================================
     // PHASE 8: DISK PERSISTENCE (registration, rooms, history replay, vault)
     // =========================================================================
+    private static void testFileDeletion() throws Exception {
+        String room = "#network-programming";
+        DataPersistenceManager persistence = DataPersistenceManager.getInstance();
+        TlsAuthClient.AuthResult owner = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null).authenticate("student1", "pass123");
+        TlsAuthClient.AuthResult other = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null).authenticate("student2", "pass123");
+        assertTrue(owner.success && other.success, "Two students signed in for the deletion test");
+
+        File doc = File.createTempFile("studyhub_delete_", ".pdf");
+        doc.deleteOnExit();
+        Files.writeString(doc.toPath(), "%PDF-1.4\n% file deletion test\n%%EOF");
+        FileTransferClient.TransferResult up = new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, owner.sessionToken, null)
+            .uploadFile(room, doc, false);
+        assertTrue(up.success, "student1 uploaded " + doc.getName());
+        String name = doc.getName();
+        Path stored = Paths.get(NetworkConfig.SHARED_STORAGE_DIR, "network-programming", up.storedFilename);
+        assertTrue(Files.exists(stored) && persistence.findVaultEntry(room, name) != null, "Upload is stored and indexed");
+        String deleteFrame = ProtocolConstants.CMD_DELETE_FILE + "|" + room + "|" + DataPersistenceManager.encodeField(name);
+
+        try (NioProbe intruder = new NioProbe(other.sessionToken, "student2")) {
+            intruder.awaitFrame(ProtocolConstants.EVT_SYSTEM, 4000);
+            intruder.send(deleteFrame);
+            assertTrue(intruder.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only the uploader or a moderator", 4000) != null,
+                "Another student cannot delete someone else's file");
+            assertTrue(Files.exists(stored) && persistence.findVaultEntry(room, name) != null, "Rejected delete leaves the file intact");
+        }
+
+        try (NioProbe uploader = new NioProbe(owner.sessionToken, "student1")) {
+            uploader.awaitFrame(ProtocolConstants.EVT_SYSTEM, 4000);
+            uploader.send(ProtocolConstants.CMD_JOIN + "|" + room);
+            uploader.awaitFrame(ProtocolConstants.EVT_HISTORY_BATCH, 4000);
+            uploader.send(deleteFrame);
+            assertTrue(uploader.awaitFrameContains(ProtocolConstants.EVT_FILE_REMOVED, name, 4000) != null,
+                "Uploader's delete is broadcast to the room (FILE_REMOVED)");
+        }
+        assertTrue(persistence.findVaultEntry(room, name) == null, "Deleted file removed from data/vault_index.db");
+        assertTrue(!Files.exists(stored), "Deleted file removed from shared_storage/");
+        File target = File.createTempFile("studyhub_deleted_dl_", ".pdf");
+        target.delete();
+        assertTrue(!new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, other.sessionToken, null)
+            .downloadToFile(room, name, target, null).success, "A deleted file can no longer be downloaded");
+
+        Thread.sleep(600); // history is flushed by a background writer
+        boolean journaled = persistence.getRecentHistory(room, NetworkConfig.HISTORY_REPLAY_LIMIT).stream()
+            .anyMatch(e -> ProtocolConstants.HIST_FILE_REMOVED.equals(e.getKind())
+                && name.equals(DataPersistenceManager.decodeField(e.getPayload())));
+        assertTrue(journaled, "Deletion is journaled so history replay hides the file card");
+    }
+
     private static void testPersistenceRegistrationRoomsHistory(String uploadedFileName) throws Exception {
         DataPersistenceManager persistence = DataPersistenceManager.getInstance();
         Path dataDir = Paths.get(NetworkConfig.DATA_DIR);
@@ -541,12 +592,49 @@ public class VerifyIntegrationTest {
                 String replay = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_HISTORY_BATCH, marker, 4000);
                 assertTrue(replay != null, "Late joiner received the last 50 messages replayed over NIO (HISTORY_BATCH)");
 
-                // ---- 7. Moderator pinning --------------------------------
-                String pinPayload = DataPersistenceManager.encodeField("admin") + "|12:00:00|"
-                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker);
+                // ---- 6b. Replies keep the message body intact ------------
+                // The reply reference is escaped as ONE field (as MainHubFrame.ReplyReference.toWire does).
+                String replyMarker = "Reply body " + System.currentTimeMillis();
+                String replyWire = DataPersistenceManager.encodeField(DataPersistenceManager.encodeField(username)
+                    + "|" + DataPersistenceManager.encodeField(marker) + "|" + DataPersistenceManager.encodeField("12:00:00"));
+                lateJoiner.send(ProtocolConstants.CMD_MSG + "|" + room + "|" + ProtocolConstants.ENC_PLAIN + "|" + replyMarker + "|" + replyWire);
+                String replyFrame = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_CHAT, replyMarker, 4000);
+                String[] replyParts = replyFrame == null ? new String[0] : replyFrame.split(ProtocolConstants.DELIMITER_REGEX, -1);
+                assertTrue(replyParts.length == 7 && replyMarker.equals(replyParts[4]) && replyWire.equals(replyParts[6]),
+                    "Reply keeps its body and reference as separate fields");
+
+                // ---- 7. Moderator-only actions ---------------------------
+                String pinPayload = DataPersistenceManager.encodeField(DataPersistenceManager.encodeField("admin") + "|12:00:00|"
+                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker));
                 lateJoiner.send(ProtocolConstants.CMD_PIN + "|" + room + "|" + pinPayload);
-                String denial = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators", 4000);
+                String denial = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators can pin", 4000);
                 assertTrue(denial != null, "Student pin attempt rejected (moderator-only action)");
+
+                lateJoiner.send(ProtocolConstants.CMD_PIN + "|" + room + "|");
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators can unpin", 4000) != null,
+                    "Student unpin (empty payload) attempt rejected");
+
+                String originalTopic = persistence.getRoomTopic(room);
+                lateJoiner.send(ProtocolConstants.CMD_SET_TOPIC + "|" + room + "|" + DataPersistenceManager.encodeField("hijacked"));
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators can change", 4000) != null
+                    && originalTopic.equals(persistence.getRoomTopic(room)), "Student topic change rejected");
+
+                lateJoiner.send(ProtocolConstants.CMD_CREATE_ROOM + "|" + room + "|" + DataPersistenceManager.encodeField("hijacked"));
+                lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "already exists", 4000);
+                assertTrue(originalTopic.equals(persistence.getRoomTopic(room)), "Re-creating an existing room cannot rewrite its topic");
+
+                // ---- 7b. Unknown / invalid rooms -------------------------
+                String phantom = "#phantom-" + System.currentTimeMillis();
+                lateJoiner.send(ProtocolConstants.CMD_JOIN + "|" + phantom);
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "does not exist", 4000) != null,
+                    "Joining an unknown room is rejected");
+                lateJoiner.send(ProtocolConstants.CMD_MSG + "|" + phantom + "|" + ProtocolConstants.ENC_PLAIN + "|ghost|");
+                lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "does not exist", 4000);
+                assertTrue(!Files.exists(persistence.historyFile(phantom)), "Messages to unknown rooms create no transcript file");
+
+                lateJoiner.send(ProtocolConstants.CMD_CREATE_ROOM + "|#bad name/../x|");
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Room names use", 4000) != null,
+                    "Room names outside the safe character set are rejected");
             }
 
             TlsAuthClient.AuthResult adminAuth = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null)
@@ -558,12 +646,13 @@ public class VerifyIntegrationTest {
                 moderator.send(ProtocolConstants.CMD_JOIN + "|" + room);
                 moderator.awaitFrame(ProtocolConstants.EVT_HISTORY_BATCH, 4000);
 
-                String pinPayload = DataPersistenceManager.encodeField("admin") + "|12:00:00|"
-                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker);
+                String pinPayload = DataPersistenceManager.encodeField(DataPersistenceManager.encodeField("admin") + "|12:00:00|"
+                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker));
                 moderator.send(ProtocolConstants.CMD_PIN + "|" + room + "|" + pinPayload);
                 String pinnedFrame = moderator.awaitFrame(ProtocolConstants.EVT_PINNED, 4000);
                 assertTrue(pinnedFrame != null, "Moderator pin broadcast to the room (PINNED)");
-                assertTrue(!persistence.getRoomPinned(room).isEmpty(), "Pinned message persisted with the room record");
+                assertTrue(pinPayload.equals(persistence.getRoomPinned(room)),
+                    "Pinned message persisted in full (text not truncated to the pinner's name)");
             }
         }
 

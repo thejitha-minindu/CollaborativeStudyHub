@@ -11,11 +11,12 @@ import javax.swing.SwingUtilities;
 public final class ServerLifecycleTest {
     public static void main(String[] args) {
         int exit = 0;
+        TestWorkspace.requireIsolated("ServerLifecycleTest");
         System.setProperty("studyhub.knownHosts", "build/lifecycle-known-hosts.properties");
         try {
             StudyHubServerMain candidate = new StudyHubServerMain();
             boolean rejected = false;
-            try (ServerSocket blocker = new ServerSocket(9005)) {
+            try (ServerSocket blocker = new ServerSocket(com.studyhub.common.NetworkConfig.FILE_TRANSFER_PORT)) {
                 try { candidate.start(); }
                 catch (BindException expected) { rejected = true; }
             } finally { candidate.stop(); }

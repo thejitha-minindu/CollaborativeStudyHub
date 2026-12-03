@@ -518,11 +518,8 @@ public final class DataPersistenceManager {
         lock.writeLock().lock();
         try {
             if (rooms.containsKey(key)) {
-                RoomRecord existing = rooms.get(key);
-                if (topic != null && !topic.trim().isEmpty() && !existing.getTopic().equals(topic.trim())) {
-                    existing.setTopic(topic.trim());
-                    roomsDirty.set(true);
-                }
+                // Never touch an existing room's topic here: "create" must not become a
+                // back door for non-moderators to rewrite topics (use setRoomTopic instead).
                 return false;
             }
             String resolvedTopic = (topic == null || topic.trim().isEmpty()) ? defaultRoomTopic(name) : topic.trim();
@@ -608,6 +605,19 @@ public final class DataPersistenceManager {
         try {
             vault.add(entry);
             vaultDirty.set(true);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /** Drops a deleted file from the vault index. Returns true when an entry was removed. */
+    public boolean removeVaultEntry(String fileId) {
+        if (fileId == null) return false;
+        lock.writeLock().lock();
+        try {
+            boolean removed = vault.removeIf(entry -> fileId.equals(entry.getFileId()));
+            if (removed) vaultDirty.set(true);
+            return removed;
         } finally {
             lock.writeLock().unlock();
         }
