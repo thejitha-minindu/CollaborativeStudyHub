@@ -821,9 +821,7 @@ public class MainHubFrame extends JFrame {
         chatFeedPanel.setBackground(ThemeColors.BG_CHAT);
         chatFeedPanel.setBorder(BorderFactory.createEmptyBorder(12, 16, 12, 16));
         if (chatFeedPanel.getComponentCount() == 0) {
-            emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
-            emptyRoom.setBorder(BorderFactory.createEmptyBorder(28, 20, 28, 20));
-            chatFeedPanel.add(emptyRoom);
+            addEmptyRoomState();
         }
         chatFeedPanel.add(chatFiller);
 
@@ -1580,9 +1578,7 @@ public class MainHubFrame extends JFrame {
 
         chatFeedPanel.removeAll();
         if (chatFeedPanel.getComponentCount() == 0) {
-            emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
-            emptyRoom.setBorder(BorderFactory.createEmptyBorder(28, 20, 28, 20));
-            chatFeedPanel.add(emptyRoom);
+            addEmptyRoomState();
         }
         chatFeedPanel.add(chatFiller);
         chatFeedPanel.revalidate();
@@ -1987,6 +1983,9 @@ public class MainHubFrame extends JFrame {
         private final ReplyReference reply;
         private final JLabel textLabel;
         private final JPanel actionBox;
+        /** Child controls that also receive hover events (the Reply / Pin buttons). */
+        private JComponent[] hoverTargets = new JComponent[0];
+        private boolean hovered;
 
         MessageCard(String sender, String text, String time, boolean aes, ReplyReference reply, boolean consecutive) {
             this.sender = sender;
@@ -2009,8 +2008,11 @@ public class MainHubFrame extends JFrame {
                 AvatarComponent avatar = new AvatarComponent(sender, 38, null, false);
                 add(avatar, BorderLayout.WEST);
 
-                JPanel metaRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+                // BoxLayout (not FlowLayout, which adds a leading gap) keeps the name flush with the text.
+                JPanel metaRow = new JPanel();
+                metaRow.setLayout(new BoxLayout(metaRow, BoxLayout.X_AXIS));
                 metaRow.setOpaque(false);
+                metaRow.setAlignmentX(Component.LEFT_ALIGNMENT);
 
                 JLabel nameLbl = new JLabel(memberNames.getOrDefault(sender, sender));
                 nameLbl.setFont(ThemeColors.FONT_BOLD);
@@ -2028,7 +2030,8 @@ public class MainHubFrame extends JFrame {
                 timeLbl.setForeground(ThemeColors.TEXT_MUTED);
 
                 metaRow.add(nameLbl);
-                if (role.equals("MOD")) metaRow.add(roleTag);
+                if (role.equals("MOD")) { metaRow.add(Box.createHorizontalStrut(8)); metaRow.add(roleTag); }
+                metaRow.add(Box.createHorizontalStrut(8));
                 metaRow.add(timeLbl);
 
                 if (aes) {
@@ -2038,11 +2041,13 @@ public class MainHubFrame extends JFrame {
                     aesPill.setForeground(ThemeColors.STATUS_ONLINE);
                     aesPill.setOpaque(true);
                     aesPill.setBackground(ThemeColors.BG_INPUT);
+                    metaRow.add(Box.createHorizontalStrut(8));
                     metaRow.add(aesPill);
                 }
 
                 // Hover actions (Reply / Pin)
-                actionBox = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+                actionBox = new JPanel();
+                actionBox.setLayout(new BoxLayout(actionBox, BoxLayout.X_AXIS));
                 actionBox.setOpaque(false);
                 actionBox.setVisible(false);
 
@@ -2055,8 +2060,17 @@ public class MainHubFrame extends JFrame {
                 pinBtn.addActionListener(e -> pinMessage(sender, text, time));
 
                 actionBox.add(replyBtn);
+                actionBox.add(Box.createHorizontalStrut(4));
                 actionBox.add(pinBtn);
+                metaRow.add(Box.createHorizontalStrut(12));
                 metaRow.add(actionBox);
+                metaRow.add(Box.createHorizontalGlue());
+                // Reserve the row height the hover buttons need, so showing them never makes
+                // the message jump down (part of the hover "glitch").
+                int rowHeight = Math.max(metaRow.getPreferredSize().height, actionBox.getPreferredSize().height);
+                metaRow.setPreferredSize(new Dimension(metaRow.getPreferredSize().width, rowHeight));
+                metaRow.setMaximumSize(new Dimension(Integer.MAX_VALUE, rowHeight));
+                hoverTargets = new JComponent[] { replyBtn, pinBtn };
 
                 contentBox.add(metaRow);
 
@@ -2066,7 +2080,8 @@ public class MainHubFrame extends JFrame {
                         + "<b style='color:#5865F2;'>" + escapeHtml(reply.sender) + "</b> "
                         + escapeHtml(reply.snippet) + "</div></html>");
                     quoteLbl.setFont(ThemeColors.FONT_MUTED);
-                    quoteLbl.setBorder(BorderFactory.createEmptyBorder(2, 4, 2, 4));
+                    quoteLbl.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 4));
+                    quoteLbl.setAlignmentX(Component.LEFT_ALIGNMENT);
                     contentBox.add(quoteLbl);
                 }
             } else {
@@ -2087,7 +2102,12 @@ public class MainHubFrame extends JFrame {
             }
 
             textLabel = new JLabel();
-            contentBox.add(Box.createVerticalStrut(3));
+            // Every row in this column must share LEFT alignment: BoxLayout offsets a left-aligned
+            // label toward the middle when siblings are centred, which indented the message text.
+            textLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+            Component gap = Box.createVerticalStrut(3);
+            ((JComponent) gap).setAlignmentX(Component.LEFT_ALIGNMENT);
+            contentBox.add(gap);
             contentBox.add(textLabel);
             add(contentBox, BorderLayout.CENTER);
 
@@ -2109,26 +2129,38 @@ public class MainHubFrame extends JFrame {
             button.setBorderPainted(false);
             button.setFocusPainted(false);
             button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            // No default button padding: keeps the hover row the same height as the name row.
+            button.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 4));
+            button.setMargin(new java.awt.Insets(0, 0, 0, 0));
+            button.addMouseListener(new MouseAdapter() {
+                @Override public void mouseEntered(MouseEvent e) { button.setForeground(ThemeColors.TEXT_PRIMARY); }
+                @Override public void mouseExited(MouseEvent e) { button.setForeground(ThemeColors.TEXT_MUTED); }
+            });
         }
 
+        /**
+         * Hover highlight + Reply/Pin buttons. Moving from the card onto one of its buttons fires
+         * mouseExited on the card; reacting to that hid the button under the pointer, which then
+         * re-entered the card and showed it again - an endless flicker. Only leave the hover
+         * state once the pointer is really outside the card.
+         */
         private void installInteractions() {
-            addMouseListener(new MouseAdapter() {
+            MouseAdapter hover = new MouseAdapter() {
                 @Override
                 public void mouseEntered(MouseEvent e) {
-                    actionBox.setVisible(true);
-                    setBackground(ThemeColors.BG_CARD);
-                    revalidate();
-                    repaint();
+                    setHovered(true);
                 }
 
                 @Override
                 public void mouseExited(MouseEvent e) {
-                    actionBox.setVisible(false);
-                    setBackground(ThemeColors.BG_CHAT);
-                    revalidate();
-                    repaint();
+                    java.awt.Point p = SwingUtilities.convertPoint(e.getComponent(), e.getPoint(), MessageCard.this);
+                    if (!contains(p)) setHovered(false);
                 }
+            };
+            addMouseListener(hover);
+            for (JComponent target : hoverTargets) target.addMouseListener(hover);
 
+            addMouseListener(new MouseAdapter() {
                 @Override
                 public void mousePressed(MouseEvent e) {
                     maybeShowPopup(e);
@@ -2139,6 +2171,15 @@ public class MainHubFrame extends JFrame {
                     maybeShowPopup(e);
                 }
             });
+        }
+
+        private void setHovered(boolean value) {
+            if (hovered == value) return; // avoid needless relayouts while the mouse moves
+            hovered = value;
+            actionBox.setVisible(value);
+            setBackground(value ? ThemeColors.BG_CARD : ThemeColors.BG_CHAT);
+            actionBox.revalidate();
+            repaint();
         }
 
         private void maybeShowPopup(MouseEvent e) {
@@ -2306,15 +2347,24 @@ public class MainHubFrame extends JFrame {
         }
     }
 
+    /** Centered "Welcome to the conversation" placeholder shown while a room has no messages. */
+    private void addEmptyRoomState() {
+        emptyRoom.setText("<html><div style='text-align:center;'><h2>Welcome to the conversation</h2>"
+            + "Drop files here or start the conversation</div></html>");
+        emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
+        emptyRoom.setHorizontalAlignment(JLabel.CENTER);
+        emptyRoom.setAlignmentX(Component.CENTER_ALIGNMENT);
+        emptyRoom.setBorder(BorderFactory.createEmptyBorder(56, 20, 28, 20));
+        chatFeedPanel.add(emptyRoom);
+    }
+
     /** Adds a card just above the bottom glue so cards keep their natural height. */
     private void appendCard(JComponent card) {
         if (card instanceof MessageCard || card instanceof TransferCard) chatFeedPanel.remove(emptyRoom);
         chatFeedPanel.remove(chatFiller);
         chatFeedPanel.add(card);
         if (chatFeedPanel.getComponentCount() == 0) {
-            emptyRoom.setForeground(ThemeColors.TEXT_MUTED);
-            emptyRoom.setBorder(BorderFactory.createEmptyBorder(28, 20, 28, 20));
-            chatFeedPanel.add(emptyRoom);
+            addEmptyRoomState();
         }
         chatFeedPanel.add(chatFiller);
         chatFeedPanel.revalidate();

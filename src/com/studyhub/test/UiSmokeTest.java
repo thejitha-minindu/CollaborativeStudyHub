@@ -61,6 +61,7 @@ public final class UiSmokeTest {
             });
             verifyRoomHistoryReplay();
             verifyLongMessageLayout();
+            verifyMessageCardHoverAndAlignment();
             Thread.sleep(500);
             SwingUtilities.invokeAndWait(() -> {
                 try {
@@ -145,6 +146,47 @@ public final class UiSmokeTest {
                 require(card.getHeight() >= card.getPreferredSize().height && card.getHeight() > 420,
                     "Long message card grows to fit its text instead of clipping");
                 snapshot(workspace, "09-long-message");
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+    }
+
+    /** Text sits flush under the name, hover is stable over the buttons, and the empty state is centred. */
+    private static void verifyMessageCardHoverAndAlignment() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            try {
+                workspace.validate();
+                java.util.List<?> cards = (java.util.List<?>) field(workspace, "messageCards");
+                JComponent card = (JComponent) cards.get(0);
+                JComponent label = (JComponent) field(card, "textLabel");
+                Container column = label.getParent();
+                Component metaRow = column.getComponent(0);
+                int textX = SwingUtilities.convertPoint(label, 0, 0, card).x;
+                int nameX = SwingUtilities.convertPoint(column, metaRow.getX(), 0, card).x;
+                require(Math.abs(textX - nameX) <= 1, "Message text starts flush under the sender name (no indent)");
+
+                int before = card.getHeight();
+                Method hover = card.getClass().getDeclaredMethod("setHovered", boolean.class);
+                hover.setAccessible(true);
+                hover.invoke(card, true);
+                workspace.validate();
+                require(card.getHeight() == before, "Showing Reply / Pin on hover does not change the message height");
+
+                // Pointer moves from the card onto the Reply button: the card gets mouseExited at a
+                // point that is still inside it. That must NOT end the hover (it caused the flicker).
+                long now = System.currentTimeMillis();
+                card.dispatchEvent(new MouseEvent(card, MouseEvent.MOUSE_EXITED, now, 0, 20, 10, 0, false));
+                require(Boolean.TRUE.equals(field(card, "hovered")), "Hover stays on while the pointer is over Reply / Pin");
+                card.dispatchEvent(new MouseEvent(card, MouseEvent.MOUSE_EXITED, now, 0, -5, -5, 0, false));
+                require(Boolean.FALSE.equals(field(card, "hovered")), "Hover ends when the pointer leaves the message");
+
+                invokeString(workspace, "switchRoom", "#algorithms");
+                workspace.validate();
+                JComponent empty = (JComponent) field(workspace, "emptyRoom");
+                JComponent feed = (JComponent) field(workspace, "chatFeedPanel");
+                int emptyCentre = empty.getX() + empty.getWidth() / 2;
+                require(Math.abs(emptyCentre - feed.getWidth() / 2) <= 4, "Empty-room welcome is horizontally centred");
+                snapshot(workspace, "10-empty-room-centred");
+                invokeString(workspace, "switchRoom", "#general");
             } catch (Exception e) { throw new RuntimeException(e); }
         });
     }
