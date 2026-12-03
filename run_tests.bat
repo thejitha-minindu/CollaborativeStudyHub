@@ -15,7 +15,7 @@ if exist "%JAVA_HOME%\bin\java.exe" (
     )
 )
 
-call build.bat
+call "%~dp0build.bat"
 if errorlevel 1 exit /b 1
 
 set "CLASSES=%~dp0out"

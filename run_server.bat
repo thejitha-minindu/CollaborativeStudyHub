@@ -12,7 +12,7 @@ if exist "%JAVA_HOME%\bin\java.exe" (
 )
 
 if not exist out\com\studyhub\server\StudyHubServerMain.class (
-    call build.bat
+    call "%~dp0build.bat"
     if errorlevel 1 exit /b 1
 )
 
