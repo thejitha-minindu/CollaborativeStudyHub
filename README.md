@@ -7,7 +7,7 @@ A local desktop workspace for study groups: conversations, rooms, typing indicat
 Both laptops need a full **JDK 17 or newer** (including `javac` and `keytool`) and must be on the same trusted Wi-Fi/LAN. Give each laptop its own repository copy. Do **not** copy the host's generated `certs/` or `data/` to a joining laptop.
 
 1. On both laptops, run `build.bat` (Windows), or `bash build.sh` (macOS/Linux). Builds target Java 17 even when compiled with a newer JDK.
-2. On **Laptop A**, mark your trusted Windows Wi-Fi connection as **Private**. Right-click **`allow_wifi_ports.bat` → Run as administrator** once. This adds named inbound rules for TCP **9000, 9001, 9443** and UDP **9876, 9877**, restricted to the local subnet on **Private/Domain** profiles. It does not disable the firewall. Organization policy may still restrict connections.
+2. On **Laptop A**, mark your trusted Windows Wi-Fi connection as **Private**. Right-click **`allow_wifi_ports.bat` → Run as administrator** once. This adds named inbound rules for TCP **9000, 9005, 9443** and UDP **9876, 9877**, restricted to the local subnet on **Private/Domain** profiles. It does not disable the firewall. Organization policy may still restrict connections.
 3. Launch **`run_client.bat`** on both laptops (or `bash run_client.sh`). Windows launches the app with `javaw`, without leaving a console window open. The scripts work when launched from another directory and compile automatically if classes are missing.
 4. On **Laptop A**, choose **Host a Workspace**, enter a name such as **CS Networking Study Group**, choose **Create Account**, and enter your display name, username, and password. **Host & Create Account** starts all services in the background and signs you in. Existing members can use **Host & Sign In**. You can also start the host separately with **Start Workspace** before signing in.
 5. On **Laptop B**, stay on **Join a Workspace**. Within a few seconds, select Laptop A's workspace card, then create an account or sign in to an account on **that host**. Cards show workspace name, reachable host IPv4, online count, and an active indicator.
@@ -23,7 +23,7 @@ Accounts belong to the host workspace. Usernames use 3–24 letters, digits, und
 - Windows VPN, security software, or managed-network policy can restrict local traffic. The host enumerates active physical IPv4 adapters, prefers private Wi-Fi addresses, and broadcasts through each adapter's directed subnet broadcast in addition to `255.255.255.255` and local loopback.
 - With multiple adapters, use the IPv4 on the **same subnet as your friend**. The copied address prefers Wi-Fi; the beacon sent through each adapter includes that adapter's address. The listener trusts the actual packet sender, using the advertised IPv4 for loopback/fallback, and deduplicates by IP plus workspace name.
 - A port already in use is reported inline when hosting. Close the conflicting host/application or join an existing StudyHub host. The app keeps the documented ports; it does not silently switch them. Failed embedded startup releases services already started so you can retry.
-- Windows `netstat -ano | findstr :9001` can help identify a port conflict. A System/PID 4 listener belongs to Windows; do not terminate System. Resolve the service conflict or use another host machine.
+- Windows `netstat -ano | findstr :9005` can help identify a port conflict. A System/PID 4 listener belongs to Windows; do not terminate System. Resolve the service conflict or use another host machine.
 - Changing Wi-Fi or DHCP address may require selecting the host again. Client chat reconnects to the selected host after a temporary disconnection. A new host certificate requires fingerprint verification as described below.
 
 ## Connection security and local data
@@ -78,7 +78,7 @@ bash run_server.sh
 java -cp out com.studyhub.server.StudyHubServerMain "CS Networking Study Group"
 ```
 
-Each host process exposes wildcard listeners on TCP **9443, 9000, 9001** and UDP **9877**, and broadcasts discovery to UDP **9876**. Avoid running the embedded host and standalone host simultaneously on one machine.
+Each host process exposes wildcard listeners on TCP **9443, 9000, 9005** and UDP **9877**, and broadcasts discovery to UDP **9876**. Avoid running the embedded host and standalone host simultaneously on one machine.
 
 ## Build and verify
 

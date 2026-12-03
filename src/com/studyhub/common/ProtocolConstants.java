@@ -60,7 +60,7 @@ public final class ProtocolConstants {
     public static final String EVT_PINNED = "PINNED";               // PINNED|<room>|<payload>
     public static final String EVT_VAULT_LIST = "VAULT_LIST";       // VAULT_LIST|<room>|<fileId>|<orig>|<stored>|<size>|<sha>|<uploader>|<ts>
 
-    // File Transfer Protocol Commands (Port 9001)
+    // File Transfer Protocol Commands (Port 9005)
     public static final String CMD_UPLOAD = "UPLOAD";
     public static final String RESP_UPLOAD_OK = "UPLOAD_OK";
     public static final String RESP_UPLOAD_TAMPERED = "UPLOAD_TAMPERED";

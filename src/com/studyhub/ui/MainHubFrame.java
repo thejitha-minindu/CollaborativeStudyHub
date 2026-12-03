@@ -1721,7 +1721,7 @@ public class MainHubFrame extends JFrame {
     }
 
     // =========================================================================
-    // DRAG & DROP FILE SHARING (Port 9001)
+    // DRAG & DROP FILE SHARING (Port 9005)
     // =========================================================================
     private void installDropTarget(Component component) {
         new DropTarget(component, new DropTargetAdapter() {
@@ -1764,7 +1764,7 @@ public class MainHubFrame extends JFrame {
     }
 
     // =========================================================================
-    // TCP FILE VAULT, UPLOADS & DOWNLOADS MANAGER (Port 9001)
+    // TCP FILE VAULT, UPLOADS & DOWNLOADS MANAGER (Port 9005)
     // =========================================================================
     private void chooseAndUploadFile() {
         JFileChooser chooser = new JFileChooser();

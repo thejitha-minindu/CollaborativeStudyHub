@@ -37,7 +37,7 @@ public class NetworkInspectorPanel extends JPanel {
 
     // Live Metrics Badges
     private final JLabel nioMetricsBadge = createMetricBadge("NIO: Single-Thread EventLoop [Active]");
-    private final JLabel fileMetricsBadge = createMetricBadge("FileChannel: Standby (16KB Chunks)");
+    private final JLabel fileMetricsBadge = createMetricBadge("FileChannel: Standby (256KB Chunks)");
     private final JLabel tlsMetricsBadge = createMetricBadge("TLS: Not Connected");
     private final JLabel udpMetricsBadge = createMetricBadge("UDP: Discovery Port 9876 Active");
     private final JLabel httpMetricsBadge = createMetricBadge("Pool: 5 Threads Ready");
@@ -80,7 +80,7 @@ public class NetworkInspectorPanel extends JPanel {
         tabbedPane.setUI(new CustomTabbedPaneUI());
 
         tabbedPane.addTab("1. NIO Selector (9000)", createTab(nioMetricsBadge, nioLogArea));
-        tabbedPane.addTab("2. TCP FileChannel (9001)", createTab(fileMetricsBadge, fileLogArea));
+        tabbedPane.addTab("2. TCP FileChannel (9005)", createTab(fileMetricsBadge, fileLogArea));
         JPanel cryptoTab = createTab(tlsMetricsBadge, tlsLogArea);
         tamper.setOpaque(false); tamper.setForeground(ThemeColors.TEXT_MUTED); tamper.setFont(ThemeColors.FONT_BODY);
         tamper.setToolTipText("Evaluation only: the next upload flips a byte so SHA-256 verification rejects it.");

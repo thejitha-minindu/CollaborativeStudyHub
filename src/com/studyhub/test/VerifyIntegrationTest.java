@@ -74,7 +74,7 @@ public class VerifyIntegrationTest {
             testNioMultiplexing(authResult);
 
             // 5. Test Module 2: TCP FileChannel Transfer & SHA-256 Tamper Detection
-            System.out.println("\n[PHASE 5] Testing Module 2: TCP FileChannel & SHA-256 Tamper Detection (Port 9001)...");
+            System.out.println("\n[PHASE 5] Testing Module 2: TCP FileChannel & SHA-256 Tamper Detection (Port 9005)...");
             String uploadedFileName = testFileTransferAndTamper(authResult);
 
             // 6. Test Module 5: Concurrent Multithreading & LinkPreviewCallable
@@ -140,7 +140,7 @@ public class VerifyIntegrationTest {
             }
             assertTrue(Integer.parseInt(parts[3]) == NetworkConfig.TLS_AUTH_PORT, "Beacon announces TLS port 9443");
             assertTrue(Integer.parseInt(parts[4]) == NetworkConfig.NIO_CHAT_PORT, "Beacon announces NIO port 9000");
-            assertTrue(Integer.parseInt(parts[5]) == NetworkConfig.FILE_TRANSFER_PORT, "Beacon announces FileTransfer port 9001");
+            assertTrue(Integer.parseInt(parts[5]) == NetworkConfig.FILE_TRANSFER_PORT, "Beacon announces FileTransfer port 9005");
         }
     }
 

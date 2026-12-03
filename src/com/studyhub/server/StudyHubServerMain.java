@@ -74,7 +74,7 @@ public class StudyHubServerMain {
             nioChatServer.start();
             System.out.println("[SERVICE 2/5] NIO Non-Blocking Chat Server active on Port " + NetworkConfig.NIO_CHAT_PORT);
 
-            // 4. Start TCP FileChannel Transfer (Port 9001)
+            // 4. Start TCP FileChannel Transfer (Port 9005)
             fileTransferServer.start();
             System.out.println("[SERVICE 3/5] TCP FileTransfer Server active on Port " + NetworkConfig.FILE_TRANSFER_PORT);
 

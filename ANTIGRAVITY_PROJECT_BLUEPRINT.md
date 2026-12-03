@@ -77,7 +77,7 @@ CollaborativeStudyHub/
 ### Port Allocations (`NetworkConfig.java`)
 - `TLS_AUTH_PORT = 9443` (TCP over TLSv1.2/TLSv1.3)
 - `NIO_CHAT_PORT = 9000` (TCP Non-Blocking `ServerSocketChannel`)
-- `FILE_TRANSFER_PORT = 9001` (TCP `ServerSocket` + `FileChannel`)
+- `FILE_TRANSFER_PORT = 9005` (TCP `ServerSocket` + `FileChannel`)
 - `UDP_DISCOVERY_PORT = 9876` (UDP Server $\rightarrow$ Client LAN Broadcast)
 - `UDP_PULSE_PORT = 9877` (UDP Client $\rightarrow$ Server Presence/Typing Datagrams)
 
@@ -125,7 +125,7 @@ CollaborativeStudyHub/
   - `DM|<targetUser>|<encFlag>|<content>` $\rightarrow$ Routes directly to target user's `SocketChannel`.
 
 #### 3.4 Reliable File Transfer with `FileChannel` & SHA-256 (`com.studyhub.transfer`)
-- **Server (`FileTransferServer` on `Port 9001`):**
+- **Server (`FileTransferServer` on `Port 9005`):**
   - Uses `java.net.ServerSocket` accepting TCP connections and submitting each transfer session to a worker pool.
   - **Upload Flow:**
     1. Reads UTF-8 header line: `UPLOAD|<sessionToken>|<room>|<filename>|<fileSize>|<expectedSha256>|<simulateTamper:true|false>`
@@ -196,11 +196,11 @@ After generating all files, execute the following verification steps before fini
 1. Run `build.sh` (or `javac`) and verify **zero compilation errors or warnings**.
 2. Start `StudyHubServerMain` in the background and confirm:
    - `certs/studyhub_keystore.p12` is auto-created.
-   - Ports `9443`, `9000`, `9001`, `9876`, and `9877` bind cleanly.
+   - Ports `9443`, `9000`, `9005`, `9876`, and `9877` bind cleanly.
 3. Write and run an automated headless integration smoke test (`VerifyIntegrationTest`) that:
    - Discovers the server via UDP broadcast on `9876`.
    - Authenticates via TLS on `9443` and receives a valid token + AES key.
    - Connects via NIO `SocketChannel` on `9000`, joins `#network-programming`, and exchanges framed messages.
-   - Uploads a test PDF via TCP + `FileChannel` on `9001` (verifying both `UPLOAD_OK` and `UPLOAD_TAMPERED` when tampered).
+   - Uploads a test PDF via TCP + `FileChannel` on `9005` (verifying both `UPLOAD_OK` and `UPLOAD_TAMPERED` when tampered).
    - Submits a URL message (`https://example.com`) and verifies `LinkPreviewCallable` resolves via `ExecutorService` + `HttpURLConnection`.
    - Cleanly shuts down the test server after verification.

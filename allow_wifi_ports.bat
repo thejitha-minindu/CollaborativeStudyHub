@@ -10,7 +10,7 @@ if errorlevel 1 (
 )
 netsh advfirewall firewall show rule name="StudyHub WiFi TCP" >nul 2>&1
 if errorlevel 1 (
-    netsh advfirewall firewall add rule name="StudyHub WiFi TCP" dir=in action=allow protocol=TCP localport=9000,9001,9443 profile=private,domain remoteip=localsubnet
+    netsh advfirewall firewall add rule name="StudyHub WiFi TCP" dir=in action=allow protocol=TCP localport=9000,9005,9443 profile=private,domain remoteip=localsubnet
     if errorlevel 1 goto failed
 )
 netsh advfirewall firewall show rule name="StudyHub WiFi UDP" >nul 2>&1
