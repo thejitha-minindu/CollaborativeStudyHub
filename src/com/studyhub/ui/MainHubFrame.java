@@ -208,6 +208,7 @@ public class MainHubFrame extends JFrame {
     private boolean inspectorExpanded = false;
     private Timer drawerAnimation;
     private JLabel profileNameLabel;
+    private AvatarComponent profileAvatar;
     private final JLabel emptyRoom = new JLabel("<html><h2>Welcome to the conversation</h2>Drop files here or start the conversation</html>");
     private final Map<String, String> memberNames = new LinkedHashMap<>();
     private final java.util.concurrent.ExecutorService writes = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -565,6 +566,8 @@ public class MainHubFrame extends JFrame {
         userPanel.setOpaque(false);
 
         AvatarComponent avatar = new AvatarComponent(session.username, 34, ThemeColors.STATUS_ONLINE, true);
+        avatar.setIdentity(session.username, session.displayName);
+        profileAvatar = avatar;
 
         JPanel namePanel = new JPanel();
         namePanel.setLayout(new BoxLayout(namePanel, BoxLayout.Y_AXIS));
@@ -1294,8 +1297,11 @@ public class MainHubFrame extends JFrame {
                                 String st = (us.length > 1) ? us[1] : ProtocolConstants.STATUS_ONLINE;
                                 String role = us.length > 2 ? us[2] : ProtocolConstants.ROLE_STUDENT;
                                 if (us.length > 3) memberNames.put(u, new String(java.util.Base64.getDecoder().decode(us[3]), java.nio.charset.StandardCharsets.UTF_8));
-                                membersModel.addElement(new MemberItem(u, st, role, memberNames.getOrDefault(u, u)));
+                                membersModel.addElement(new MemberItem(u, st, role, displayNameFor(u)));
                             }
+                            // History is replayed before the member list arrives, so cards drawn
+                            // earlier still show raw usernames; update them now.
+                            for (MessageCard card : messageCards) card.refreshIdentity();
                         }
                     }
                     break;
@@ -1415,6 +1421,8 @@ public class MainHubFrame extends JFrame {
                     if (parts.length >= 2) {
                         session.displayName = DataPersistenceManager.decodeField(parts[1]);
                         profileNameLabel.setText(session.displayName);
+                        if (profileAvatar != null) profileAvatar.setIdentity(session.username, session.displayName);
+                        for (MessageCard card : messageCards) card.refreshIdentity();
                         ToastNotification.show(this, "Profile updated", "Your display name has been saved.", ToastNotification.Type.SUCCESS);
                     }
                     break;
@@ -1986,6 +1994,10 @@ public class MainHubFrame extends JFrame {
         /** Child controls that also receive hover events (the Reply / Pin buttons). */
         private JComponent[] hoverTargets = new JComponent[0];
         private boolean hovered;
+        /** Name row pieces, refreshed when display names arrive (null for consecutive cards). */
+        private JLabel nameLbl;
+        private JLabel youLbl;
+        private AvatarComponent avatar;
 
         MessageCard(String sender, String text, String time, boolean aes, ReplyReference reply, boolean consecutive) {
             this.sender = sender;
@@ -2005,7 +2017,7 @@ public class MainHubFrame extends JFrame {
             contentBox.setOpaque(false);
 
             if (!consecutive) {
-                AvatarComponent avatar = new AvatarComponent(sender, 38, null, false);
+                avatar = new AvatarComponent(sender, 38, null, false);
                 add(avatar, BorderLayout.WEST);
 
                 // BoxLayout (not FlowLayout, which adds a leading gap) keeps the name flush with the text.
@@ -2014,9 +2026,14 @@ public class MainHubFrame extends JFrame {
                 metaRow.setOpaque(false);
                 metaRow.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-                JLabel nameLbl = new JLabel(memberNames.getOrDefault(sender, sender));
+                nameLbl = new JLabel();
                 nameLbl.setFont(ThemeColors.FONT_BOLD);
                 nameLbl.setForeground(sender.equalsIgnoreCase(session.username) ? ThemeColors.ACCENT_PRIMARY : ThemeColors.TEXT_PRIMARY);
+                youLbl = new JLabel(" (you)");
+                youLbl.setFont(ThemeColors.FONT_MUTED);
+                youLbl.setForeground(ThemeColors.TEXT_MUTED);
+                youLbl.setVisible(sender.equalsIgnoreCase(session.username));
+                refreshIdentity();
 
                 String role = sender.equalsIgnoreCase("admin") ? "MOD" : "STUDENT";
                 JLabel roleTag = new JLabel(" " + role + " ");
@@ -2030,6 +2047,7 @@ public class MainHubFrame extends JFrame {
                 timeLbl.setForeground(ThemeColors.TEXT_MUTED);
 
                 metaRow.add(nameLbl);
+                metaRow.add(youLbl);
                 if (role.equals("MOD")) { metaRow.add(Box.createHorizontalStrut(8)); metaRow.add(roleTag); }
                 metaRow.add(Box.createHorizontalStrut(8));
                 metaRow.add(timeLbl);
@@ -2077,7 +2095,7 @@ public class MainHubFrame extends JFrame {
                 if (reply != null) {
                     contentBox.add(Box.createVerticalStrut(2));
                     JLabel quoteLbl = new JLabel("<html><div style='border-left:3px solid #5865F2; padding-left:8px; color:#949BA4;'>"
-                        + "<b style='color:#5865F2;'>" + escapeHtml(reply.sender) + "</b> "
+                        + "<b style='color:#5865F2;'>" + escapeHtml(displayNameFor(reply.sender)) + "</b> "
                         + escapeHtml(reply.snippet) + "</div></html>");
                     quoteLbl.setFont(ThemeColors.FONT_MUTED);
                     quoteLbl.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 4));
@@ -2114,6 +2132,14 @@ public class MainHubFrame extends JFrame {
             installInteractions();
             applyTooltip();
             renderText("");
+        }
+
+        /** Shows the sender's current display name (and matching avatar initials). */
+        void refreshIdentity() {
+            if (nameLbl == null) return;
+            String display = displayNameFor(sender);
+            nameLbl.setText(display);
+            if (avatar != null) avatar.setIdentity(sender, display);
         }
 
         private void applyTooltip() {
@@ -2247,12 +2273,32 @@ public class MainHubFrame extends JFrame {
         }
     }
 
+    /**
+     * Best known display name for a username: our own from the session, others from the latest
+     * USER_LIST. Case-insensitive, because usernames are case-insensitive on the server.
+     */
+    private String displayNameFor(String username) {
+        if (username == null) return "";
+        if (username.equalsIgnoreCase(session.username) && session.displayName != null
+                && !session.displayName.isBlank()) {
+            return session.displayName;
+        }
+        for (Map.Entry<String, String> entry : memberNames.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(username) && entry.getValue() != null && !entry.getValue().isBlank()) {
+                return entry.getValue();
+            }
+        }
+        return username;
+    }
+
     private void renderChatMessageCard(String sender, String message, String time, boolean isAes,
                                        String replyWire, boolean fromHistory) {
-        boolean isConsecutive = !fromHistory && sender.equalsIgnoreCase(lastSender);
+        ReplyReference reply = ReplyReference.fromWire(replyWire);
+        // A reply always gets its own header: collapsed ("consecutive") cards have no room for
+        // the quoted message, which is why the sender never saw their own reply quote.
+        boolean isConsecutive = !fromHistory && reply == null && sender.equalsIgnoreCase(lastSender);
         lastSender = sender;
 
-        ReplyReference reply = ReplyReference.fromWire(replyWire);
         MessageCard card = new MessageCard(sender, message, time, isAes, reply, isConsecutive);
         card.applyHighlight(activeSearchQuery);
         messageCards.add(card);
@@ -2672,7 +2718,7 @@ public class MainHubFrame extends JFrame {
     // =========================================================================
     // CUSTOM RENDERERS FOR SIDEBARS
     // =========================================================================
-    private static class MemberCellRenderer extends JPanel implements ListCellRenderer<MemberItem> {
+    private class MemberCellRenderer extends JPanel implements ListCellRenderer<MemberItem> {
 
         private static final long serialVersionUID = 1L;
         private final AvatarComponent avatar = new AvatarComponent("?", 28);
@@ -2710,7 +2756,12 @@ public class MainHubFrame extends JFrame {
         @Override
         public Component getListCellRendererComponent(JList<? extends MemberItem> list, MemberItem item, int index, boolean isSelected, boolean cellHasFocus) {
             setBackground(isSelected ? ThemeColors.BG_HOVER : ThemeColors.BG_PANEL);
-            nameLbl.setText(item.displayName);
+            avatar.setIdentity(item.username, item.displayName);
+            boolean self = item.username.equalsIgnoreCase(session.username);
+            // Plain text for others; for ourselves add a muted "(you)" tag.
+            nameLbl.setText(self
+                ? "<html>" + escapeHtml(item.displayName) + " <span style='color:#949BA4; font-weight:normal;'>(you)</span></html>"
+                : item.displayName);
             nameLbl.setForeground(ThemeColors.TEXT_PRIMARY);
 
             Color dotColor;

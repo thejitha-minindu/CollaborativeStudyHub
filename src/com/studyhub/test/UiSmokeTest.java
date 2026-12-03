@@ -62,6 +62,7 @@ public final class UiSmokeTest {
             verifyRoomHistoryReplay();
             verifyLongMessageLayout();
             verifyMessageCardHoverAndAlignment();
+            verifyOwnRepliesAndNames();
             Thread.sleep(500);
             SwingUtilities.invokeAndWait(() -> {
                 try {
@@ -188,6 +189,52 @@ public final class UiSmokeTest {
                 snapshot(workspace, "10-empty-room-centred");
                 invokeString(workspace, "switchRoom", "#general");
             } catch (Exception e) { throw new RuntimeException(e); }
+        });
+    }
+
+    /** The sender sees their own reply quote, their messages say "(you)", and names come from USER_LIST. */
+    private static void verifyOwnRepliesAndNames() throws Exception {
+        // Inbound frames are handled with invokeLater, so send in one EDT turn and check in the next.
+        String[] me = new String[2];
+        onEdt(() -> {
+            LoginDiscoveryDialog.SessionData session = (LoginDiscoveryDialog.SessionData) field(workspace, "session");
+            me[0] = session.username; me[1] = session.displayName;
+            String replyWire = com.studyhub.common.DataPersistenceManager.encodeField(
+                com.studyhub.common.DataPersistenceManager.encodeField("sam") + "|"
+                + com.studyhub.common.DataPersistenceManager.encodeField("quoted text") + "|"
+                + com.studyhub.common.DataPersistenceManager.encodeField("12:01"));
+            invokeString(workspace, "handleInboundNioFrame", "CHAT|#general|" + me[0] + "|PLAIN|first of mine|12:03|");
+            invokeString(workspace, "handleInboundNioFrame", "CHAT|#general|" + me[0] + "|PLAIN|my reply|12:04|" + replyWire);
+        });
+        onEdt(() -> {
+            java.util.List<?> cards = (java.util.List<?>) field(workspace, "messageCards");
+            Object replyCard = cards.get(cards.size() - 1);
+            require(field(replyCard, "reply") != null && field(replyCard, "nameLbl") != null,
+                "Own reply right after own message keeps its header and quoted message");
+            require(me[1].equals(((JLabel) field(replyCard, "nameLbl")).getText())
+                    && ((JLabel) field(replyCard, "youLbl")).isVisible(),
+                "Own messages show the display name with a (you) tag");
+            invokeString(workspace, "handleInboundNioFrame", "CHAT|#general|sam|PLAIN|hello there|12:05|");
+        });
+        onEdt(() -> {
+            String b64 = java.util.Base64.getEncoder().encodeToString("Sam Lee".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            invokeString(workspace, "handleInboundNioFrame", "USER_LIST|#general|SAM:ONLINE:STUDENT:" + b64);
+        });
+        onEdt(() -> {
+            java.util.List<?> cards = (java.util.List<?>) field(workspace, "messageCards");
+            Object samCard = cards.get(cards.size() - 1);
+            require("Sam Lee".equals(((JLabel) field(samCard, "nameLbl")).getText())
+                    && !((JLabel) field(samCard, "youLbl")).isVisible(),
+                "Existing messages update to the member's display name when USER_LIST arrives");
+            workspace.validate();
+            snapshot(workspace, "11-own-reply-and-names");
+        });
+    }
+
+    private interface EdtStep { void run() throws Exception; }
+    private static void onEdt(EdtStep step) throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            try { step.run(); } catch (Exception e) { throw new RuntimeException(e); }
         });
     }
 

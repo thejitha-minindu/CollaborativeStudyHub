@@ -27,7 +27,8 @@ public class AvatarComponent extends JComponent {
         new Color(0xE6, 0x7E, 0x22)  // Orange
     };
 
-    private final String username;
+    private String username;   // colour key: stable per account
+    private String label;      // initials source: the display name when known
     private final int size;
     private Color statusColor;
     private boolean showStatus;
@@ -38,6 +39,7 @@ public class AvatarComponent extends JComponent {
 
     public AvatarComponent(String username, int size, Color statusColor, boolean showStatus) {
         this.username = username != null ? username : "?";
+        this.label = this.username;
         this.size = size;
         this.statusColor = statusColor;
         this.showStatus = showStatus;
@@ -45,6 +47,16 @@ public class AvatarComponent extends JComponent {
         setMinimumSize(new Dimension(size, size));
         setMaximumSize(new Dimension(size, size));
         setOpaque(false);
+    }
+
+    /**
+     * Colour comes from the username (so a person keeps one colour everywhere); initials come
+     * from the display name ("Student One" -> "SO") so similar usernames stay distinguishable.
+     */
+    public void setIdentity(String username, String displayName) {
+        this.username = username != null ? username : "?";
+        this.label = displayName != null && !displayName.isBlank() ? displayName : this.username;
+        repaint();
     }
 
     public void setStatusColor(Color c) {
@@ -72,7 +84,7 @@ public class AvatarComponent extends JComponent {
         g2.fillOval(0, 0, size, size);
 
         // Draw initials
-        String initials = extractInitials(username);
+        String initials = extractInitials(label);
         g2.setColor(Color.WHITE);
         g2.setFont(ThemeColors.FONT_AVATAR.deriveFont((float) (size * 0.42)));
         FontMetrics fm = g2.getFontMetrics();
@@ -99,7 +111,12 @@ public class AvatarComponent extends JComponent {
 
     private String extractInitials(String name) {
         if (name == null || name.isEmpty()) return "?";
+        String[] words = name.trim().split("\s+");
+        if (words.length >= 2 && !words[0].isEmpty() && !words[1].isEmpty()) {
+            return (words[0].substring(0, 1) + words[1].substring(0, 1)).toUpperCase();
+        }
         String clean = name.trim().replaceAll("[^a-zA-Z0-9]", "");
+        if (clean.isEmpty()) return "?";
         if (clean.length() <= 2) return clean.toUpperCase();
         return clean.substring(0, 2).toUpperCase();
     }
