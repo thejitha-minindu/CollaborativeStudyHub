@@ -215,6 +215,8 @@ public class MainHubFrame extends JFrame {
     private AvatarComponent profileAvatar;
     private final JLabel emptyRoom = new JLabel("<html><h2>Welcome to the conversation</h2>Drop files here or start the conversation</html>");
     private final Map<String, String> memberNames = new LinkedHashMap<>();
+    /** Roles from USER_LIST (username -> STUDENT / MODERATOR), for the MOD badge. */
+    private final Map<String, String> memberRoles = new LinkedHashMap<>();
     private final java.util.concurrent.ExecutorService writes = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "Workspace-Writer"); t.setDaemon(true); return t;
     });
@@ -383,8 +385,9 @@ public class MainHubFrame extends JFrame {
         unpinBtn.setBorderPainted(false);
         unpinBtn.setFocusPainted(false);
         unpinBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        unpinBtn.setToolTipText("Unpin (moderators only)");
+        unpinBtn.setToolTipText("Unpin");
         unpinBtn.addActionListener(e -> clearPinnedMessage());
+        unpinBtn.setVisible(ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(session.role)); // moderator-only
 
         pinnedBanner.add(pinIcon, BorderLayout.WEST);
         pinnedBanner.add(pinnedLabel, BorderLayout.CENTER);
@@ -1301,6 +1304,7 @@ public class MainHubFrame extends JFrame {
                                 String u = us[0];
                                 String st = (us.length > 1) ? us[1] : ProtocolConstants.STATUS_ONLINE;
                                 String role = us.length > 2 ? us[2] : ProtocolConstants.ROLE_STUDENT;
+                                memberRoles.put(u, role);
                                 if (us.length > 3) memberNames.put(u, new String(java.util.Base64.getDecoder().decode(us[3]), java.nio.charset.StandardCharsets.UTF_8));
                                 membersModel.addElement(new MemberItem(u, st, role, displayNameFor(u)));
                             }
@@ -2033,6 +2037,8 @@ public class MainHubFrame extends JFrame {
         private JLabel nameLbl;
         private JLabel youLbl;
         private AvatarComponent avatar;
+        private JLabel roleTag;
+        private Component roleGap;
 
         MessageCard(String sender, String text, String time, boolean aes, ReplyReference reply, boolean consecutive) {
             this.sender = sender;
@@ -2070,12 +2076,13 @@ public class MainHubFrame extends JFrame {
                 youLbl.setVisible(sender.equalsIgnoreCase(session.username));
                 refreshIdentity();
 
-                String role = sender.equalsIgnoreCase("admin") ? "MOD" : "STUDENT";
-                JLabel roleTag = new JLabel(" " + role + " ");
+                // MOD badge from the sender's real role (was hard-coded to the username "admin").
+                roleTag = new JLabel(" MOD ");
                 roleTag.setFont(new Font("Dialog", Font.BOLD, 9));
                 roleTag.setForeground(ThemeColors.TEXT_DARK);
                 roleTag.setOpaque(true);
-                roleTag.setBackground(role.equals("MOD") ? ThemeColors.BADGE_MOD : ThemeColors.BADGE_STUDENT);
+                roleTag.setBackground(ThemeColors.BADGE_MOD);
+                roleGap = Box.createHorizontalStrut(8);
 
                 JLabel timeLbl = new JLabel(time);
                 timeLbl.setFont(ThemeColors.FONT_MUTED);
@@ -2083,7 +2090,9 @@ public class MainHubFrame extends JFrame {
 
                 metaRow.add(nameLbl);
                 metaRow.add(youLbl);
-                if (role.equals("MOD")) { metaRow.add(Box.createHorizontalStrut(8)); metaRow.add(roleTag); }
+                metaRow.add(roleGap);
+                metaRow.add(roleTag);
+                refreshIdentity();
                 metaRow.add(Box.createHorizontalStrut(8));
                 metaRow.add(timeLbl);
 
@@ -2111,6 +2120,8 @@ public class MainHubFrame extends JFrame {
                 JButton pinBtn = new JButton("Pin to Room");
                 styleHoverAction(pinBtn);
                 pinBtn.addActionListener(e -> pinMessage(sender, text, time));
+                // Pinning is moderator-only on the server, so don't offer it to students.
+                pinBtn.setVisible(isModerator(session.username));
 
                 actionBox.add(replyBtn);
                 actionBox.add(Box.createHorizontalStrut(4));
@@ -2175,6 +2186,11 @@ public class MainHubFrame extends JFrame {
             String display = displayNameFor(sender);
             nameLbl.setText(display);
             if (avatar != null) avatar.setIdentity(sender, display);
+            if (roleTag != null) {
+                boolean mod = isModerator(sender);
+                roleTag.setVisible(mod);
+                roleGap.setVisible(mod);
+            }
         }
 
         private void applyTooltip() {
@@ -2251,7 +2267,7 @@ public class MainHubFrame extends JFrame {
             JMenuItem pinItem = new JMenuItem("Pin to Room");
             pinItem.addActionListener(ev -> pinMessage(sender, text, time));
             menu.add(replyItem);
-            menu.add(pinItem);
+            if (isModerator(session.username)) menu.add(pinItem);
             menu.show(e.getComponent(), e.getX(), e.getY());
         }
 
@@ -2312,6 +2328,19 @@ public class MainHubFrame extends JFrame {
      * Best known display name for a username: our own from the session, others from the latest
      * USER_LIST. Case-insensitive, because usernames are case-insensitive on the server.
      */
+    private boolean isModerator(String username) {
+        if (username == null) return false;
+        if (username.equalsIgnoreCase(session.username)) {
+            return ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(session.role);
+        }
+        for (Map.Entry<String, String> entry : memberRoles.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(username)) {
+                return ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(entry.getValue());
+            }
+        }
+        return false;
+    }
+
     private String displayNameFor(String username) {
         if (username == null) return "";
         if (username.equalsIgnoreCase(session.username) && session.displayName != null

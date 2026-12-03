@@ -219,7 +219,7 @@ public final class UiSmokeTest {
         });
         onEdt(() -> {
             String b64 = java.util.Base64.getEncoder().encodeToString("Sam Lee".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            invokeString(workspace, "handleInboundNioFrame", "USER_LIST|#general|SAM:ONLINE:STUDENT:" + b64);
+            invokeString(workspace, "handleInboundNioFrame", "USER_LIST|#general|SAM:ONLINE:MODERATOR:" + b64);
         });
         onEdt(() -> {
             java.util.List<?> cards = (java.util.List<?>) field(workspace, "messageCards");
@@ -227,6 +227,13 @@ public final class UiSmokeTest {
             require("Sam Lee".equals(((JLabel) field(samCard, "nameLbl")).getText())
                     && !((JLabel) field(samCard, "youLbl")).isVisible(),
                 "Existing messages update to the member's display name when USER_LIST arrives");
+            require(((JLabel) field(samCard, "roleTag")).isVisible(),
+                "MOD badge follows the member's real role from USER_LIST");
+            Object myCard = cards.get(cards.size() - 2);
+            require(!((JLabel) field(myCard, "roleTag")).isVisible(), "Students get no MOD badge");
+            JComponent[] actions = (JComponent[]) field(myCard, "hoverTargets");
+            require(actions[0].isVisible() && !actions[1].isVisible(),
+                "Students see Reply but not Pin (pinning is moderator-only)");
             workspace.validate();
             snapshot(workspace, "11-own-reply-and-names");
         });
