@@ -63,6 +63,7 @@ public final class UiSmokeTest {
             verifyLongMessageLayout();
             verifyMessageCardHoverAndAlignment();
             verifyOwnRepliesAndNames();
+            verifySingleFileCard();
             Thread.sleep(500);
             SwingUtilities.invokeAndWait(() -> {
                 try {
@@ -228,6 +229,62 @@ public final class UiSmokeTest {
                 "Existing messages update to the member's display name when USER_LIST arrives");
             workspace.validate();
             snapshot(workspace, "11-own-reply-and-names");
+        });
+    }
+
+    /** Own upload = one card with "Open"; someone else's file = one card with "Download". */
+    private static void verifySingleFileCard() throws Exception {
+        java.io.File original = java.io.File.createTempFile("studyhub_ui_upload_", ".pdf");
+        original.deleteOnExit();
+        String name = original.getName();
+        String sha = "10b4bae9f380ad86aa00000000000000000000000000000000000000000000ff";
+        Object[] cardHolder = new Object[1];
+        onEdt(() -> {
+            String me = ((LoginDiscoveryDialog.SessionData) field(workspace, "session")).username;
+            // Simulate uploadFiles(): an upload card registered as pending, then a verified result.
+            Class<?> cardClass = Class.forName("com.studyhub.ui.MainHubFrame$TransferCard");
+            java.lang.reflect.Constructor<?> ctor = cardClass.getDeclaredConstructor(MainHubFrame.class, String.class, long.class, boolean.class);
+            ctor.setAccessible(true);
+            Object card = ctor.newInstance(workspace, name, 1_300_000L, true);
+            cardHolder[0] = card;
+            Method append = MainHubFrame.class.getDeclaredMethod("appendCard", JComponent.class);
+            append.setAccessible(true);
+            append.invoke(workspace, card);
+            Method key = MainHubFrame.class.getDeclaredMethod("fileKey", String.class, String.class);
+            key.setAccessible(true);
+            String fileKey = (String) key.invoke(null, "#general", name);
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> pending = (java.util.Map<String, Object>) field(workspace, "pendingUploadCards");
+            pending.put(fileKey, card);
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, java.io.File> uploaded = (java.util.Map<String, java.io.File>) field(workspace, "uploadedLocalFiles");
+            uploaded.put(fileKey, original);
+            Method done = cardClass.getDeclaredMethod("uploadSucceeded", java.io.File.class);
+            done.setAccessible(true);
+            done.invoke(card, original);
+            // The server's announcement of our own upload arrives afterwards.
+            invokeString(workspace, "handleInboundNioFrame", "FILE_ADDED|#general|" + name + "|1300000|" + me + "|" + sha);
+        });
+        onEdt(() -> {
+            Object card = cardHolder[0];
+            long cardsForFile = java.util.Arrays.stream(((JComponent) field(workspace, "chatFeedPanel")).getComponents())
+                .filter(c -> c.getClass().getSimpleName().equals("TransferCard")).count();
+            require(cardsForFile == 1, "Own upload shows ONE file card (got " + cardsForFile + ")");
+            require(((JButton) field(card, "openBtn")).isVisible() && !((JButton) field(card, "actionBtn")).isVisible(),
+                "Uploader gets Open, not Download");
+            require(((JLabel) field(card, "statusLabel")).getText().contains("Uploaded by you"),
+                "Own upload says \"Uploaded by you\"");
+            invokeString(workspace, "handleInboundNioFrame", "FILE_ADDED|#general|notes-from-sam.pdf|2048|sam|" + sha);
+        });
+        onEdt(() -> {
+            java.util.List<Component> fileCards = java.util.Arrays.stream(((JComponent) field(workspace, "chatFeedPanel")).getComponents())
+                .filter(c -> c.getClass().getSimpleName().equals("TransferCard")).toList();
+            Object other = fileCards.get(fileCards.size() - 1);
+            require(fileCards.size() == 2 && ((JButton) field(other, "actionBtn")).isVisible()
+                    && !((JButton) field(other, "openBtn")).isVisible(),
+                "Someone else's file shows one card with Download");
+            workspace.validate();
+            snapshot(workspace, "12-file-cards");
         });
     }
 

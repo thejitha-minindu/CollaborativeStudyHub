@@ -144,6 +144,10 @@ public class MainHubFrame extends JFrame {
     private final DefaultListModel<SharedFileRecord> vaultModel = new DefaultListModel<>();
     private final JList<SharedFileRecord> vaultList = new JList<>(vaultModel);
     private final List<SharedFileRecord> allRoomFiles = new ArrayList<>();
+    /** Our own uploads still waiting for the server's FILE_ADDED (EDT only), keyed by fileKey(). */
+    private final Map<String, TransferCard> pendingUploadCards = new java.util.HashMap<>();
+    /** Files we uploaded this session -> the original on this computer, so we can "Open" them. */
+    private final Map<String, File> uploadedLocalFiles = new java.util.HashMap<>();
 
     // Feed & Composer
     /** Feed that always matches the viewport width, so messages wrap instead of scrolling sideways. */
@@ -1076,6 +1080,7 @@ public class MainHubFrame extends JFrame {
 
         JScrollPane vaultScroll = new JScrollPane(vaultList);
         vaultScroll.setBorder(null);
+        vaultScroll.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         vaultScroll.getVerticalScrollBar().setUI(new ModernScrollBarUI(4));
         vaultScroll.getViewport().setBackground(ThemeColors.BG_PANEL);
 
@@ -1335,7 +1340,13 @@ public class MainHubFrame extends JFrame {
                                 allRoomFiles.add(rec);
                             }
                             refreshVaultModel();
-                            renderFileVaultCard(room, filename, size, uploader, sha256);
+                            TransferCard own = uploader.equalsIgnoreCase(session.username)
+                                ? pendingUploadCards.remove(fileKey(room, filename)) : null;
+                            if (own != null) {
+                                own.showFileDetails(uploader, sha256); // one card per file
+                            } else {
+                                renderFileVaultCard(room, filename, size, uploader, sha256);
+                            }
                         }
                         if (!uploader.equalsIgnoreCase(session.username)) {
                             ToastNotification.show(MainHubFrame.this, "New File Shared",
@@ -1578,6 +1589,7 @@ public class MainHubFrame extends JFrame {
 
     private void switchRoom(String newRoom) {
         currentRoom = newRoom;
+        pendingUploadCards.clear(); // their cards leave the feed with the old room
         currentRoomHeaderLabel.setText(newRoom);
         messageInput.repaint(); // refresh the "Message #room" placeholder
         String topic = roomTopics.get(newRoom);
@@ -1860,9 +1872,13 @@ public class MainHubFrame extends JFrame {
         for (File file : files) {
             // The card is built on the EDT (it may arrive from the drag & drop thread).
             final TransferCard[] holder = new TransferCard[1];
+            final String key = fileKey(uploadRoom, FileNameUtils.sanitizeName(file.getName()));
             runOnEdt(() -> {
                 holder[0] = new TransferCard(file.getName(), file.length(), true);
                 appendCard(holder[0]);
+                // The server also announces our own upload (FILE_ADDED); that announcement
+                // updates this card instead of adding a second one for the same file.
+                pendingUploadCards.put(key, holder[0]);
             });
             final TransferCard card = holder[0];
 
@@ -1879,15 +1895,17 @@ public class MainHubFrame extends JFrame {
                 SwingUtilities.invokeLater(() -> {
                     if (card == null) return;
                     if (result.success) {
-                        card.complete("Uploaded · " + result.storedFilename,
-                            ThemeColors.STATUS_ONLINE);
+                        uploadedLocalFiles.put(key, file);
+                        card.uploadSucceeded(file);
                         ToastNotification.show(MainHubFrame.this, "File Upload Verified",
                             file.getName() + " saved to the server vault.", ToastNotification.Type.SUCCESS);
                     } else if (result.tampered) {
+                        pendingUploadCards.remove(key);
                         card.complete("Integrity check failed — file rejected", ThemeColors.STATUS_DANGER);
                         ToastNotification.show(MainHubFrame.this, "TAMPER DETECTED",
                             "Server rejected upload! Computed: " + result.actualSha, ToastNotification.Type.ERROR);
                     } else {
+                        pendingUploadCards.remove(key);
                         card.complete("Upload failed: " + result.message, ThemeColors.STATUS_DANGER);
                         ToastNotification.show(MainHubFrame.this, "Upload Failed", result.message, ToastNotification.Type.ERROR);
                     }
@@ -2356,14 +2374,22 @@ public class MainHubFrame extends JFrame {
         appendCard(card);
     }
 
+    private static String fileKey(String room, String filename) {
+        return room.toLowerCase(java.util.Locale.ROOT) + "\n" + filename;
+    }
+
     private void renderFileVaultCard(String room, String filename, long size, String uploader, String sha256) {
         TransferCard card = new TransferCard(filename, size, false);
         card.showFileDetails(uploader, sha256);
         card.enableDownload(() -> downloadFile(room, filename, card));
 
-        // Offer "Open File" straight away when the file is already in this user's downloads folder.
+        // Offer "Open" instead of "Download" when we already have the file: the original we
+        // uploaded this session, or a copy in this user's downloads folder.
+        File original = uploadedLocalFiles.get(fileKey(room, filename));
         File local = new File(FileTransferClient.getUserDownloadDir(session.username), filename);
-        if (local.exists()) {
+        if (original != null && original.isFile()) {
+            card.enableOpenActions(original);
+        } else if (local.exists()) {
             card.enableOpenActions(local);
         }
         appendCard(card);
@@ -2524,9 +2550,25 @@ public class MainHubFrame extends JFrame {
             });
         }
 
+        private boolean detailsShown;
+
         void showFileDetails(String uploader, String sha256) {
             String shortSha = sha256.length() > 16 ? sha256.substring(0, 16) + "…" : sha256;
-            statusLabel.setText("SHA-256: " + shortSha + " • Uploaded by " + uploader);
+            String who = uploader.equalsIgnoreCase(session.username) ? "you" : displayNameFor(uploader);
+            statusLabel.setText("SHA-256: " + shortSha + " • Uploaded by " + who);
+            statusLabel.setForeground(ThemeColors.TEXT_MUTED);
+            detailsShown = true;
+        }
+
+        /** Our own upload finished and was verified: no download needed, just Open the original. */
+        void uploadSucceeded(File original) {
+            progressBar.setVisible(false);
+            if (!detailsShown) { // FILE_ADDED may already have filled in the hash
+                statusLabel.setText("Uploaded by you • SHA-256 verified");
+                statusLabel.setForeground(ThemeColors.TEXT_MUTED);
+            }
+            setBorderColor(ThemeColors.STATUS_ONLINE);
+            enableOpenActions(original);
         }
 
         void setProgress(long transferred, long total) {
@@ -2551,9 +2593,20 @@ public class MainHubFrame extends JFrame {
             repaint();
         }
 
+        private boolean openWired;
+
+        /** We have the file locally: a single primary "Open" button replaces "Download". */
         void enableOpenActions(File file) {
             this.localFile = file;
+            actionBtn.setVisible(false);
+            openBtn.setText("Open");
+            openBtn.setForeground(ThemeColors.TEXT_PRIMARY);
+            openBtn.setBackground(ThemeColors.STATUS_ONLINE);
+            openBtn.setToolTipText(file.getAbsolutePath());
+            openBtn.setPreferredSize(new Dimension(100, 30));
             openBtn.setVisible(true);
+            if (openWired) { revalidate(); repaint(); return; }
+            openWired = true;
             openBtn.addActionListener(e -> {
                 if (localFile != null) {
                     openFile(localFile);
