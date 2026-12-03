@@ -518,11 +518,8 @@ public final class DataPersistenceManager {
         lock.writeLock().lock();
         try {
             if (rooms.containsKey(key)) {
-                RoomRecord existing = rooms.get(key);
-                if (topic != null && !topic.trim().isEmpty() && !existing.getTopic().equals(topic.trim())) {
-                    existing.setTopic(topic.trim());
-                    roomsDirty.set(true);
-                }
+                // Never touch an existing room's topic here: "create" must not become a
+                // back door for non-moderators to rewrite topics (use setRoomTopic instead).
                 return false;
             }
             String resolvedTopic = (topic == null || topic.trim().isEmpty()) ? defaultRoomTopic(name) : topic.trim();

@@ -23,6 +23,12 @@ public final class ProtocolConstants {
     public static final String ROLE_STUDENT = "STUDENT";
     public static final String ROLE_MODERATOR = "MODERATOR";
 
+    /**
+     * Room names: '#' followed by 1-32 letters, digits, '-' or '_'. Keeping the character set
+     * filesystem-safe means two distinct rooms can never map to the same history_<room>.log.
+     */
+    public static final String ROOM_NAME_REGEX = "#[A-Za-z0-9_-]{1,32}";
+
     // TLS Auth Protocol Commands (Port 9443)
     public static final String CMD_AUTH = "AUTH";
     public static final String RESP_AUTH_OK = "AUTH_OK";

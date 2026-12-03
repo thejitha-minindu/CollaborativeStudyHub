@@ -541,12 +541,49 @@ public class VerifyIntegrationTest {
                 String replay = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_HISTORY_BATCH, marker, 4000);
                 assertTrue(replay != null, "Late joiner received the last 50 messages replayed over NIO (HISTORY_BATCH)");
 
-                // ---- 7. Moderator pinning --------------------------------
-                String pinPayload = DataPersistenceManager.encodeField("admin") + "|12:00:00|"
-                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker);
+                // ---- 6b. Replies keep the message body intact ------------
+                // The reply reference is escaped as ONE field (as MainHubFrame.ReplyReference.toWire does).
+                String replyMarker = "Reply body " + System.currentTimeMillis();
+                String replyWire = DataPersistenceManager.encodeField(DataPersistenceManager.encodeField(username)
+                    + "|" + DataPersistenceManager.encodeField(marker) + "|" + DataPersistenceManager.encodeField("12:00:00"));
+                lateJoiner.send(ProtocolConstants.CMD_MSG + "|" + room + "|" + ProtocolConstants.ENC_PLAIN + "|" + replyMarker + "|" + replyWire);
+                String replyFrame = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_CHAT, replyMarker, 4000);
+                String[] replyParts = replyFrame == null ? new String[0] : replyFrame.split(ProtocolConstants.DELIMITER_REGEX, -1);
+                assertTrue(replyParts.length == 7 && replyMarker.equals(replyParts[4]) && replyWire.equals(replyParts[6]),
+                    "Reply keeps its body and reference as separate fields");
+
+                // ---- 7. Moderator-only actions ---------------------------
+                String pinPayload = DataPersistenceManager.encodeField(DataPersistenceManager.encodeField("admin") + "|12:00:00|"
+                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker));
                 lateJoiner.send(ProtocolConstants.CMD_PIN + "|" + room + "|" + pinPayload);
-                String denial = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators", 4000);
+                String denial = lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators can pin", 4000);
                 assertTrue(denial != null, "Student pin attempt rejected (moderator-only action)");
+
+                lateJoiner.send(ProtocolConstants.CMD_PIN + "|" + room + "|");
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators can unpin", 4000) != null,
+                    "Student unpin (empty payload) attempt rejected");
+
+                String originalTopic = persistence.getRoomTopic(room);
+                lateJoiner.send(ProtocolConstants.CMD_SET_TOPIC + "|" + room + "|" + DataPersistenceManager.encodeField("hijacked"));
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Only moderators can change", 4000) != null
+                    && originalTopic.equals(persistence.getRoomTopic(room)), "Student topic change rejected");
+
+                lateJoiner.send(ProtocolConstants.CMD_CREATE_ROOM + "|" + room + "|" + DataPersistenceManager.encodeField("hijacked"));
+                lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "already exists", 4000);
+                assertTrue(originalTopic.equals(persistence.getRoomTopic(room)), "Re-creating an existing room cannot rewrite its topic");
+
+                // ---- 7b. Unknown / invalid rooms -------------------------
+                String phantom = "#phantom-" + System.currentTimeMillis();
+                lateJoiner.send(ProtocolConstants.CMD_JOIN + "|" + phantom);
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "does not exist", 4000) != null,
+                    "Joining an unknown room is rejected");
+                lateJoiner.send(ProtocolConstants.CMD_MSG + "|" + phantom + "|" + ProtocolConstants.ENC_PLAIN + "|ghost|");
+                lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "does not exist", 4000);
+                assertTrue(!Files.exists(persistence.historyFile(phantom)), "Messages to unknown rooms create no transcript file");
+
+                lateJoiner.send(ProtocolConstants.CMD_CREATE_ROOM + "|#bad name/../x|");
+                assertTrue(lateJoiner.awaitFrameContains(ProtocolConstants.EVT_SYSTEM, "Room names use", 4000) != null,
+                    "Room names outside the safe character set are rejected");
             }
 
             TlsAuthClient.AuthResult adminAuth = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null)
@@ -558,12 +595,13 @@ public class VerifyIntegrationTest {
                 moderator.send(ProtocolConstants.CMD_JOIN + "|" + room);
                 moderator.awaitFrame(ProtocolConstants.EVT_HISTORY_BATCH, 4000);
 
-                String pinPayload = DataPersistenceManager.encodeField("admin") + "|12:00:00|"
-                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker);
+                String pinPayload = DataPersistenceManager.encodeField(DataPersistenceManager.encodeField("admin") + "|12:00:00|"
+                    + DataPersistenceManager.encodeField(username) + "|" + DataPersistenceManager.encodeField(marker));
                 moderator.send(ProtocolConstants.CMD_PIN + "|" + room + "|" + pinPayload);
                 String pinnedFrame = moderator.awaitFrame(ProtocolConstants.EVT_PINNED, 4000);
                 assertTrue(pinnedFrame != null, "Moderator pin broadcast to the room (PINNED)");
-                assertTrue(!persistence.getRoomPinned(room).isEmpty(), "Pinned message persisted with the room record");
+                assertTrue(pinPayload.equals(persistence.getRoomPinned(room)),
+                    "Pinned message persisted in full (text not truncated to the pinner's name)");
             }
         }
 

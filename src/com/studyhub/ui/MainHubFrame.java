@@ -123,7 +123,23 @@ public class MainHubFrame extends JFrame {
 
     // Member & Vault Models
     private final DefaultListModel<MemberItem> membersModel = new DefaultListModel<>();
-    private final JList<MemberItem> membersList = new JList<>(membersModel);
+    private final JList<MemberItem> membersList = new JList<>(membersModel) {
+        /** Empty state instead of a blank panel while nobody is listed. */
+        @Override
+        protected void paintComponent(java.awt.Graphics g) {
+            super.paintComponent(g);
+            if (getModel().getSize() > 0) return;
+            java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
+            g2.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING,
+                java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g2.setColor(ThemeColors.TEXT_MUTED);
+            g2.setFont(ThemeColors.FONT_BODY);
+            int lineHeight = g2.getFontMetrics().getHeight();
+            g2.drawString(connected ? "No one is in this room yet." : "Connecting to workspace...", 2, lineHeight);
+            if (connected) g2.drawString("Invite friends to join you.", 2, lineHeight * 2);
+            g2.dispose();
+        }
+    };
 
     private final DefaultListModel<SharedFileRecord> vaultModel = new DefaultListModel<>();
     private final JList<SharedFileRecord> vaultList = new JList<>(vaultModel);
@@ -134,7 +150,26 @@ public class MainHubFrame extends JFrame {
     private final JScrollPane chatScrollPane = new JScrollPane(chatFeedPanel);
     private final List<MessageCard> messageCards = new ArrayList<>();
     private final Component chatFiller = Box.createVerticalGlue();
-    private final JTextField messageInput = new JTextField();
+    private final JTextField messageInput = new JTextField() {
+        /** Paints a "Message #room" hint while the composer is empty. */
+        @Override
+        protected void paintComponent(java.awt.Graphics g) {
+            super.paintComponent(g);
+            if (!getText().isEmpty()) return;
+            java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
+            g2.setRenderingHint(java.awt.RenderingHints.KEY_TEXT_ANTIALIASING,
+                java.awt.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g2.setColor(ThemeColors.TEXT_MUTED);
+            g2.setFont(getFont());
+            java.awt.Insets in = getInsets();
+            java.awt.FontMetrics fm = g2.getFontMetrics();
+            int y = in.top + (getHeight() - in.top - in.bottom - fm.getHeight()) / 2 + fm.getAscent();
+            String room = currentRoom == null ? "" : currentRoom;
+            String hint = room.startsWith("DM:") ? "Message " + room.substring(3) : "Message " + room;
+            g2.drawString(hint, in.left + 2, y);
+            g2.dispose();
+        }
+    };
     private final PillButton sendBtn = new PillButton("Send");
     private final PillButton aesToggleBtn = new PillButton("", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.STATUS_ONLINE, 12);
     private final JLabel typingIndicatorLabel = new JLabel(" ");
@@ -216,16 +251,23 @@ public class MainHubFrame extends JFrame {
             this.time = time != null ? time : "";
         }
 
-        /** Wire format (fields escaped so it stays a single protocol field). */
+        /**
+         * Wire format. The three sub-fields are joined by '|', and the whole reference is then
+         * escaped once more so it occupies exactly ONE protocol field. Without the outer escape
+         * the server split it apart and glued sender/snippet onto the message body, which broke
+         * decryption of every encrypted reply.
+         */
         String toWire() {
-            return DataPersistenceManager.encodeField(sender)
+            return DataPersistenceManager.encodeField(
+                DataPersistenceManager.encodeField(sender)
                 + "|" + DataPersistenceManager.encodeField(snippet)
-                + "|" + DataPersistenceManager.encodeField(time);
+                + "|" + DataPersistenceManager.encodeField(time));
         }
 
         static ReplyReference fromWire(String wire) {
             if (wire == null || wire.trim().isEmpty()) return null;
-            String[] parts = wire.split(ProtocolConstants.DELIMITER_REGEX, -1);
+            // Undo the outer escape from toWire(); a legacy unescaped value passes through as-is.
+            String[] parts = DataPersistenceManager.decodeField(wire).split(ProtocolConstants.DELIMITER_REGEX, -1);
             String sender = parts.length > 0 ? DataPersistenceManager.decodeField(parts[0]) : "";
             String snippet = parts.length > 1 ? DataPersistenceManager.decodeField(parts[1]) : "";
             String time = parts.length > 2 ? DataPersistenceManager.decodeField(parts[2]) : "";
@@ -402,7 +444,7 @@ public class MainHubFrame extends JFrame {
     /** Stops every client-side networking task before the window goes away. */
     private void shutdownNetworking() {
         intentionalDisconnect = true;
-        connected = false;
+        connected = false; SwingUtilities.invokeLater(membersList::repaint);
         if (idlePulseTimer != null) idlePulseTimer.stop();
         if (typingDebounceTimer != null) typingDebounceTimer.stop();
         if (reconnectTimer != null) reconnectTimer.stop();
@@ -620,7 +662,12 @@ public class MainHubFrame extends JFrame {
 
         if (res == JOptionPane.OK_OPTION && !nameField.getText().trim().isEmpty()) {
             String raw = nameField.getText().trim();
-            String roomFormatted = raw.startsWith("#") ? raw : "#" + raw;
+            String roomFormatted = (raw.startsWith("#") ? raw : "#" + raw).replace(' ', '-');
+            if (!roomFormatted.matches(ProtocolConstants.ROOM_NAME_REGEX)) {
+                ToastNotification.show(this, "Invalid room name",
+                    "Use up to 32 letters, digits, - or _ (e.g. operating-systems).", ToastNotification.Type.WARNING);
+                return;
+            }
             String topic = topicField.getText().trim();
 
             // Ask the server to persist the room - it answers with a fresh ROOM_LIST.
@@ -1038,7 +1085,7 @@ public class MainHubFrame extends JFrame {
             try {
                 nioChannel = SocketChannel.open();
                 nioChannel.socket().connect(new InetSocketAddress(session.host, session.nioPort), NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
-                connected = true;
+                connected = true; SwingUtilities.invokeLater(membersList::repaint);
 
                 inspectorPanel.logEvent(new PacketLogEvent(
                     PacketLogEvent.Module.NIO_SELECTOR,
@@ -1094,7 +1141,7 @@ public class MainHubFrame extends JFrame {
                     break;
                 }
             }
-            connected = false;
+            connected = false; SwingUtilities.invokeLater(membersList::repaint);
             if (!intentionalDisconnect) {
                 SwingUtilities.invokeLater(this::handleDisconnected);
             }
@@ -1107,7 +1154,7 @@ public class MainHubFrame extends JFrame {
         if (intentionalDisconnect) {
             return;
         }
-        connected = false;
+        connected = false; SwingUtilities.invokeLater(membersList::repaint);
         reconnectAttempt = 0;
         showReconnectBanner(true);
 
@@ -1153,7 +1200,7 @@ public class MainHubFrame extends JFrame {
                     if (intentionalDisconnect) { fresh.close(); return; }
                     closeChannel();
                     nioChannel = fresh;
-                    connected = true;
+                    connected = true; SwingUtilities.invokeLater(membersList::repaint);
                     restored = true;
 
                     inspectorPanel.logEvent(new PacketLogEvent(
@@ -1511,6 +1558,7 @@ public class MainHubFrame extends JFrame {
     private void switchRoom(String newRoom) {
         currentRoom = newRoom;
         currentRoomHeaderLabel.setText(newRoom);
+        messageInput.repaint(); // refresh the "Message #room" placeholder
         String topic = roomTopics.get(newRoom);
         currentRoomTopicLabel.setText((topic == null || topic.isEmpty())
             ? DataPersistenceManager.defaultRoomTopic(newRoom) : topic);
@@ -1562,10 +1610,13 @@ public class MainHubFrame extends JFrame {
     }
 
     private void pinMessage(String sender, String snippet, String time) {
-        String payload = DataPersistenceManager.encodeField(session.username)
+        // Escape the joined record once more so it travels as ONE protocol field; otherwise
+        // the server keeps only the first sub-field (the pinner's name) and drops the text.
+        String payload = DataPersistenceManager.encodeField(
+            DataPersistenceManager.encodeField(session.username)
             + "|" + DataPersistenceManager.encodeField(time)
             + "|" + DataPersistenceManager.encodeField(sender)
-            + "|" + DataPersistenceManager.encodeField(stripToLength(snippet, 160));
+            + "|" + DataPersistenceManager.encodeField(stripToLength(snippet, 160)));
         String cmd = ProtocolConstants.CMD_PIN + ProtocolConstants.DELIMITER + currentRoom
             + ProtocolConstants.DELIMITER + payload;
         sendNioFrame(cmd);
@@ -1590,7 +1641,8 @@ public class MainHubFrame extends JFrame {
             topBannerHost.repaint();
             return;
         }
-        String[] f = DataPersistenceManager.split(pinnedPayload);
+        // Undo the outer escape added in pinMessage(); legacy values pass through unchanged.
+        String[] f = DataPersistenceManager.split(DataPersistenceManager.decodeField(pinnedPayload));
         String by = f.length > 0 ? DataPersistenceManager.decodeField(f[0]) : "";
         String time = f.length > 1 ? DataPersistenceManager.decodeField(f[1]) : "";
         String sender = f.length > 2 ? DataPersistenceManager.decodeField(f[2]) : "";
@@ -2399,9 +2451,39 @@ public class MainHubFrame extends JFrame {
         body.add(Box.createVerticalStrut(16));
         JLabel name = new JLabel("Display name"); body.add(name);
         JTextField display = new JTextField(session.displayName, 30); name.setLabelFor(display); display.setFont(ThemeColors.FONT_BODY);
+        display.setBackground(ThemeColors.BG_INPUT); display.setForeground(ThemeColors.TEXT_PRIMARY);
+        display.setCaretColor(ThemeColors.TEXT_PRIMARY);
+        display.setBorder(BorderFactory.createCompoundBorder(
+            BorderFactory.createLineBorder(ThemeColors.BORDER_SUBTLE), BorderFactory.createEmptyBorder(6, 8, 6, 8)));
         display.setMaximumSize(new Dimension(Integer.MAX_VALUE, 36)); body.add(display);
         body.add(Box.createVerticalStrut(12)); body.add(new JLabel("Study status"));
         JComboBox<String> status = new JComboBox<>(new String[]{"Available", "Focusing / Do Not Disturb", "In Lab"});
+        // Explicit dark styling: the inherited defaults rendered light text on a white box.
+        // The Windows look-and-feel ignores combo background colours, so use the Basic UI.
+        status.setUI(new javax.swing.plaf.basic.BasicComboBoxUI() {
+            @Override
+            protected JButton createArrowButton() {
+                JButton arrow = new javax.swing.plaf.basic.BasicArrowButton(javax.swing.SwingConstants.SOUTH,
+                    ThemeColors.BG_INPUT, ThemeColors.BG_INPUT, ThemeColors.TEXT_MUTED, ThemeColors.BG_INPUT);
+                arrow.setBorder(BorderFactory.createEmptyBorder());
+                return arrow;
+            }
+        });
+        status.setBorder(BorderFactory.createLineBorder(ThemeColors.BORDER_SUBTLE));
+        status.setBackground(ThemeColors.BG_INPUT); status.setForeground(ThemeColors.TEXT_PRIMARY);
+        status.setFont(ThemeColors.FONT_BODY);
+        status.setRenderer(new javax.swing.DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(javax.swing.JList<?> list, Object value, int index,
+                                                          boolean isSelected, boolean cellHasFocus) {
+                super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+                list.setBackground(ThemeColors.BG_INPUT);
+                setBackground(isSelected && index >= 0 ? ThemeColors.ACCENT_PRIMARY : ThemeColors.BG_INPUT);
+                setForeground(ThemeColors.TEXT_PRIMARY);
+                setBorder(BorderFactory.createEmptyBorder(5, 8, 5, 8));
+                return this;
+            }
+        });
         for (int i = 0; i < ProtocolConstants.SELECTABLE_STATUSES.length; i++) if (currentStatus.equals(ProtocolConstants.SELECTABLE_STATUSES[i])) status.setSelectedIndex(i);
         status.setMaximumSize(new Dimension(Integer.MAX_VALUE, 36)); body.add(status);
         JLabel error = new JLabel(" "); error.setForeground(ThemeColors.STATUS_DANGER); body.add(error);
