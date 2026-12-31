@@ -76,8 +76,56 @@ public class SafeRoomRegistry {
     // Room name -> Set of usernames in the room
     private final Map<String, Set<String>> roomMemberships = new LinkedHashMap<>();
 
+    /** Synced Pomodoro/study timer state for a room. */
+    public static class RoomTimerState {
+        public final String state; // IDLE | RUNNING | PAUSED
+        public final long endEpochMs;
+        public final int remainingSec;
+        public final String label;
+
+        public RoomTimerState(String state, long endEpochMs, int remainingSec, String label) {
+            this.state = state;
+            this.endEpochMs = endEpochMs;
+            this.remainingSec = remainingSec;
+            this.label = label != null ? label : "Focus";
+        }
+    }
+
+    /** Live poll or quiz record for a room. */
+    public static class PollRecord {
+        public final String pollId;
+        public final String room;
+        public final String creator;
+        public final String question;
+        public final int correctIdx; // -1 for regular poll
+        public final List<String> options;
+        public final Map<String, Integer> votes = new HashMap<>();
+
+        public PollRecord(String pollId, String room, String creator, String question, int correctIdx, List<String> options) {
+            this.pollId = pollId;
+            this.room = room;
+            this.creator = creator;
+            this.question = question;
+            this.correctIdx = correctIdx;
+            this.options = new ArrayList<>(options);
+        }
+
+        public int[] counts() {
+            int[] c = new int[options.size()];
+            for (int idx : votes.values()) {
+                if (idx >= 0 && idx < c.length) c[idx]++;
+            }
+            return c;
+        }
+    }
+
     // File repository catalog (hydrated from data/vault_index.db on boot)
     private final List<SharedFileRecord> fileCatalog = new ArrayList<>();
+    // Room-scoped collaboration state (Phase 3)
+    private final Map<String, RoomTimerState> roomTimers = new HashMap<>();
+    private final Map<String, List<PollRecord>> roomPolls = new HashMap<>();
+    private final Map<String, List<String>> roomStrokes = new HashMap<>();
+    private static final int MAX_STROKES_PER_ROOM = 2000;
 
     public SafeRoomRegistry() {
         this(DataPersistenceManager.getInstance());
@@ -430,5 +478,112 @@ public class SafeRoomRegistry {
             for (Set<String> members : roomMemberships.values()) online.addAll(members);
             return online.size();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: Synced Timer, Polls, Whiteboard & Checklist Tasks
+    // ------------------------------------------------------------------
+
+    public RoomTimerState updateRoomTimer(String room, String action, int durationSec, String label) {
+        String key = room.toLowerCase();
+        String safeLabel = (label == null || label.trim().isEmpty()) ? "Focus" : label.trim();
+        synchronized (stateLock) {
+            RoomTimerState current = roomTimers.get(key);
+            if ("START".equalsIgnoreCase(action)) {
+                int secs = durationSec > 0 ? durationSec : (current != null && current.remainingSec > 0 ? current.remainingSec : 1500);
+                long endMs = System.currentTimeMillis() + secs * 1000L;
+                RoomTimerState next = new RoomTimerState("RUNNING", endMs, secs, safeLabel);
+                roomTimers.put(key, next);
+                return next;
+            } else if ("PAUSE".equalsIgnoreCase(action)) {
+                int rem = 0;
+                if (current != null && "RUNNING".equals(current.state)) {
+                    rem = (int) Math.max(0L, (current.endEpochMs - System.currentTimeMillis() + 999L) / 1000L);
+                } else if (current != null) {
+                    rem = current.remainingSec;
+                }
+                RoomTimerState next = new RoomTimerState("PAUSED", 0L, rem, current != null ? current.label : safeLabel);
+                roomTimers.put(key, next);
+                return next;
+            } else {
+                RoomTimerState next = new RoomTimerState("IDLE", 0L, 0, safeLabel);
+                roomTimers.put(key, next);
+                return next;
+            }
+        }
+    }
+
+    public RoomTimerState getRoomTimer(String room) {
+        synchronized (stateLock) {
+            return roomTimers.get(room.toLowerCase());
+        }
+    }
+
+    public PollRecord createPoll(String room, String creator, String question, int correctIdx, List<String> options) {
+        String pollId = UUID.randomUUID().toString().substring(0, 8);
+        PollRecord poll = new PollRecord(pollId, room, creator, question, correctIdx, options);
+        synchronized (stateLock) {
+            roomPolls.computeIfAbsent(room.toLowerCase(), k -> new ArrayList<>()).add(poll);
+        }
+        return poll;
+    }
+
+    public PollRecord votePoll(String room, String pollId, String username, int optIdx) {
+        synchronized (stateLock) {
+            List<PollRecord> list = roomPolls.get(room.toLowerCase());
+            if (list == null) return null;
+            for (PollRecord p : list) {
+                if (p.pollId.equals(pollId) && optIdx >= 0 && optIdx < p.options.size()) {
+                    p.votes.put(username.toLowerCase(), optIdx);
+                    return p;
+                }
+            }
+            return null;
+        }
+    }
+
+    public List<PollRecord> getRoomPolls(String room) {
+        synchronized (stateLock) {
+            List<PollRecord> list = roomPolls.get(room.toLowerCase());
+            return list == null ? Collections.emptyList() : new ArrayList<>(list);
+        }
+    }
+
+    public void addWhiteboardStroke(String room, String strokeWire) {
+        synchronized (stateLock) {
+            List<String> strokes = roomStrokes.computeIfAbsent(room.toLowerCase(), k -> new ArrayList<>());
+            if (strokes.size() >= MAX_STROKES_PER_ROOM) strokes.remove(0);
+            strokes.add(strokeWire);
+        }
+    }
+
+    public void clearWhiteboard(String room) {
+        synchronized (stateLock) {
+            List<String> strokes = roomStrokes.get(room.toLowerCase());
+            if (strokes != null) strokes.clear();
+        }
+    }
+
+    public List<String> getWhiteboardStrokes(String room) {
+        synchronized (stateLock) {
+            List<String> strokes = roomStrokes.get(room.toLowerCase());
+            return strokes == null ? Collections.emptyList() : new ArrayList<>(strokes);
+        }
+    }
+
+    public List<DataPersistenceManager.TaskRecord> getTasks(String room) {
+        return persistence.getTasks(room);
+    }
+
+    public DataPersistenceManager.TaskRecord addTask(String room, String author, String text) {
+        return persistence.addTask(room, author, text);
+    }
+
+    public boolean toggleTask(String room, String taskId) {
+        return persistence.toggleTask(room, taskId);
+    }
+
+    public boolean deleteTask(String room, String taskId) {
+        return persistence.deleteTask(room, taskId);
     }
 }

@@ -143,6 +143,8 @@ public class TlsAuthServer {
                 handleRegister(parts, writer);
             } else if (parts.length >= 3 && ProtocolConstants.CMD_AUTH.equals(parts[0])) {
                 handleAuth(parts, clientIp, writer);
+            } else if (parts.length >= 4 && ProtocolConstants.CMD_CHANGE_PASS.equals(parts[0])) {
+                handleChangePassword(parts, clientIp, writer);
             } else {
                 writer.println(ProtocolConstants.RESP_AUTH_FAIL + ProtocolConstants.DELIMITER + "Bad protocol handshake");
             }
@@ -235,6 +237,42 @@ public class TlsAuthServer {
                 "AUTH_FAIL",
                 "User: " + username + " rejected (" + clientIp + ")"
             ));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // CHANGE_PASS|<username>|<oldSha256>|<newSha256>
+    // ------------------------------------------------------------------
+    private void handleChangePassword(String[] parts, String clientIp, PrintWriter writer) {
+        String username = parts[1].trim();
+        String oldSha = parts[2].trim();
+        String newSha = parts[3].trim();
+
+        if (isRateLimited(clientIp)) {
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER
+                + "Too many attempts. Try again shortly.");
+            return;
+        }
+        if (!SHA256_PATTERN.matcher(newSha).matches()) {
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER + "Malformed password digest");
+            return;
+        }
+        if (!registry.validateCredentials(username, oldSha)) {
+            recordAuthFailure(clientIp);
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER + "Current password is incorrect");
+            return;
+        }
+        clearAuthFailures(clientIp);
+        if (registry.updatePassword(username, newSha)) {
+            writer.println(ProtocolConstants.RESP_PASS_OK + ProtocolConstants.DELIMITER + "Password updated");
+            telemetrySink.accept(new PacketLogEvent(
+                PacketLogEvent.Module.TLS_SECURITY,
+                PacketLogEvent.Direction.TX,
+                "PASS_OK Updated",
+                "User: " + username + " rotated PBKDF2 password"
+            ));
+        } else {
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER + "Account not found");
         }
     }
 

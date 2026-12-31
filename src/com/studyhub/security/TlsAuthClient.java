@@ -277,6 +277,42 @@ public class TlsAuthClient {
         }
     }
 
+    /**
+     * Changes an account's password over TLSv1.3:
+     * {@code CHANGE_PASS|<username>|<oldSha256>|<newSha256>}.
+     */
+    public RegisterResult changePassword(String username, String oldPlainPassword, String newPlainPassword) {
+        CertificateDetails certDetails = new CertificateDetails();
+        try {
+            SSLContext sslContext = KeystoreBootstrap.createClientSslContext(host + ":" + port);
+            SSLSocketFactory ssf = sslContext.getSocketFactory();
+            try (SSLSocket socket = (SSLSocket) ssf.createSocket()) {
+                socket.connect(new java.net.InetSocketAddress(host, port), NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
+                socket.setEnabledProtocols(new String[]{NetworkConfig.TLS_PROTOCOL});
+                socket.setSoTimeout(NetworkConfig.TCP_SOCKET_TIMEOUT_MS);
+                socket.startHandshake();
+
+                PrintWriter writer = new PrintWriter(socket.getOutputStream(), true, StandardCharsets.UTF_8);
+                BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+
+                String req = ProtocolConstants.CMD_CHANGE_PASS + ProtocolConstants.DELIMITER + username
+                    + ProtocolConstants.DELIMITER + CryptoIntegrityService.computeSha256(oldPlainPassword)
+                    + ProtocolConstants.DELIMITER + CryptoIntegrityService.computeSha256(newPlainPassword);
+                writer.println(req);
+
+                String response = reader.readLine();
+                if (response == null) return RegisterResult.fail("Empty response from TLS Auth Server", certDetails);
+                String[] parts = response.split(ProtocolConstants.DELIMITER_REGEX, -1);
+                if (ProtocolConstants.RESP_PASS_OK.equals(parts[0])) {
+                    return new RegisterResult(true, username, username, "", 0, null, certDetails);
+                }
+                return RegisterResult.fail(parts.length > 1 ? parts[1] : "Password change rejected", certDetails);
+            }
+        } catch (Exception e) {
+            return RegisterResult.fail(e.getMessage(), certDetails);
+        }
+    }
+
     /** Tiny indirection so the security package does not need a static import of common helpers. */
     private static final class DataPersistenceManagerHolder {
         static String decode(String value) {

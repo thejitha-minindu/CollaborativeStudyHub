@@ -97,6 +97,8 @@ public class VerifyIntegrationTest {
             testPhase1SecurityHardening(uploadedFileName);
             System.out.println("\n[PHASE 11] Phase 2 UX protocols (ROOM_ACTIVITY, LINK_PREVIEW, DM history, SET_TOPIC)...");
             testPhase2Protocols();
+            System.out.println("\n[PHASE 12] Phase 3 collaboration (Timer, Polls, Checklist, Whiteboard, Change Password)...");
+            testPhase3Features();
 
             System.out.println("\n======================================================================");
             System.out.println("   >>> ALL 5 NETWORKING MODULE TESTS PASSED WITH 100% SUCCESS! <<<    ");
@@ -816,6 +818,69 @@ public class VerifyIntegrationTest {
             String updatedList = p1.await(f -> f.startsWith("ROOM_LIST|") && f.contains(newTopic));
             assertTrue(updatedList != null, "Moderator SET_TOPIC updates and broadcasts ROOM_LIST");
         }
+    }
+
+    private static void testPhase3Features() throws Exception {
+        TlsAuthClient authClient = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null);
+        // Dedicated account for password rotation so seeded accounts stay untouched
+        String user = "p3user_" + System.currentTimeMillis();
+        assertTrue(authClient.register(user, "Initial1!", "Phase Three").success, "Registered Phase 3 test account");
+        TlsAuthClient.AuthResult a1 = authClient.authenticate(user, "Initial1!");
+        TlsAuthClient.AuthResult a2 = authClient.authenticate("student2", "pass123");
+        assertTrue(a1.success && a2.success, "Signed in two peers for Phase 3 checks");
+
+        try (Peer p1 = new Peer(); Peer p2 = new Peer()) {
+            p1.send("HELLO|" + a1.sessionToken + "|" + user);
+            p2.send("HELLO|" + a2.sessionToken + "|student2");
+            p1.await(f -> f.startsWith("TASK_LIST|#general|"));
+            p2.await(f -> f.startsWith("TASK_LIST|#general|"));
+
+            // 1. Synced timer
+            p1.send("TIMER|#general|START|1500|Focus");
+            String timerEvt = p2.await(f -> f.startsWith("TIMER_SYNC|#general|RUNNING|"));
+            assertTrue(timerEvt != null && timerEvt.endsWith("|Focus"), "TIMER START synced to room peer");
+
+            // 2. Live poll + vote
+            p1.send("POLL_CREATE|#general|" + DataPersistenceManager.encodeField("Best protocol for chat?") + "|0|TCP|UDP");
+            String pollCreated = p2.await(f -> f.startsWith("POLL_UPDATE|#general|") && f.contains("Best protocol"));
+            assertTrue(pollCreated != null, "POLL_CREATE broadcast to room peer");
+            String pollId = pollCreated.split("\\|", -1)[2];
+            p2.send("POLL_VOTE|#general|" + pollId + "|0");
+            String pollVoted = p1.await(f -> f.startsWith("POLL_UPDATE|#general|" + pollId + "|") && f.contains("TCP:1"));
+            assertTrue(pollVoted != null, "POLL_VOTE tallies update in real time");
+
+            // 3. Persistent checklist tasks
+            String taskText = "Review TCP congestion control " + System.currentTimeMillis();
+            p1.send("TASK_ADD|#general|" + DataPersistenceManager.encodeField(taskText));
+            String taskList = p2.await(f -> f.startsWith("TASK_LIST|#general|") && f.contains(taskText));
+            assertTrue(taskList != null, "TASK_ADD synced to room peer");
+            DataPersistenceManager.getInstance().flush();
+            DataPersistenceManager reloaded = DataPersistenceManager.forDirectory(Paths.get(NetworkConfig.DATA_DIR));
+            assertTrue(reloaded.getTasks("#general").stream().anyMatch(t -> taskText.equals(t.getText())),
+                "Checklist task persists across server restart");
+            String taskId = reloaded.getTasks("#general").stream()
+                .filter(t -> taskText.equals(t.getText())).findFirst().get().getTaskId();
+            p2.send("TASK_TOGGLE|#general|" + taskId);
+            assertTrue(p1.await(f -> f.startsWith("TASK_LIST|#general|") && f.contains("|1|")) != null,
+                "TASK_TOGGLE updates completion state");
+            p1.send("TASK_DELETE|#general|" + taskId);
+            assertTrue(p2.await(f -> f.startsWith("TASK_LIST|#general|") && !f.contains(taskText)) != null,
+                "TASK_DELETE removes task for room");
+
+            // 4. Whiteboard stroke & clear
+            p1.send("WB_STROKE|#general|#5865f2|4|10,10;50,50");
+            assertTrue(p2.await(f -> f.equals("WB_STROKE|#general|#5865f2|4|10,10;50,50")) != null,
+                "WB_STROKE broadcast to room peer");
+            p1.send("WB_CLEAR|#general");
+            assertTrue(p2.await(f -> f.equals("WB_CLEAR|#general")) != null,
+                "WB_CLEAR broadcast to room peer");
+        }
+
+        // 5. Password change over TLS
+        TlsAuthClient.RegisterResult changed = authClient.changePassword(user, "Initial1!", "Rotated9!");
+        assertTrue(changed.success, "CHANGE_PASS succeeded over TLS");
+        assertTrue(!authClient.authenticate(user, "Initial1!").success, "Old password rejected after rotation");
+        assertTrue(authClient.authenticate(user, "Rotated9!").success, "New password accepted after rotation");
     }
 
     /**

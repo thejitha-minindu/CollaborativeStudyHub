@@ -279,6 +279,7 @@ public class NioChatServer {
                         sendPinnedMessage(ctx, session.getCurrentRoom());
                         sendHistoryBatch(ctx, session.getCurrentRoom());
                         sendVaultList(ctx, session.getCurrentRoom());
+                        sendRoomCollaborationSnapshot(ctx, session.getCurrentRoom());
 
                         broadcastUserList(session.getCurrentRoom());
                     } else {
@@ -314,6 +315,7 @@ public class NioChatServer {
                     sendPinnedMessage(ctx, newRoom);
                     sendHistoryBatch(ctx, newRoom);
                     sendVaultList(ctx, newRoom);
+                    sendRoomCollaborationSnapshot(ctx, newRoom);
 
                     sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER + "Joined room " + newRoom
                         + ". Replaying last " + NetworkConfig.HISTORY_REPLAY_LIMIT + " messages.");
@@ -446,6 +448,120 @@ public class NioChatServer {
                 }
                 break;
 
+            case ProtocolConstants.CMD_TIMER:
+                if (parts.length >= 3 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    String action = parts[2].trim();
+                    int durationSec = 0;
+                    if (parts.length >= 4 && !parts[3].trim().isEmpty()) {
+                        try { durationSec = Math.max(0, Math.min(7200, Integer.parseInt(parts[3].trim()))); }
+                        catch (NumberFormatException ignored) {}
+                    }
+                    String label = parts.length >= 5 ? DataPersistenceManager.decodeField(parts[4].trim()) : "Focus";
+                    SafeRoomRegistry.RoomTimerState timer = registry.updateRoomTimer(room, action, durationSec, label);
+                    broadcastToRoom(room, formatTimerFrame(room, timer));
+                }
+                break;
+
+            case ProtocolConstants.CMD_POLL_CREATE:
+                if (parts.length >= 6 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    String question = DataPersistenceManager.decodeField(parts[2].trim());
+                    int correctIdx = -1;
+                    try { correctIdx = Integer.parseInt(parts[3].trim()); } catch (NumberFormatException ignored) {}
+                    List<String> options = new java.util.ArrayList<>();
+                    for (int i = 4; i < parts.length && options.size() < 8; i++) {
+                        String opt = DataPersistenceManager.decodeField(parts[i].trim());
+                        if (!opt.isEmpty()) options.add(opt);
+                    }
+                    if (!question.isEmpty() && options.size() >= 2) {
+                        SafeRoomRegistry.PollRecord poll = registry.createPoll(room, ctx.getUsername(), question, correctIdx, options);
+                        broadcastPollUpdate(poll);
+                    }
+                }
+                break;
+
+            case ProtocolConstants.CMD_POLL_VOTE:
+                if (parts.length >= 4 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    String pollId = parts[2].trim();
+                    int optIdx;
+                    try { optIdx = Integer.parseInt(parts[3].trim()); } catch (NumberFormatException e) { break; }
+                    SafeRoomRegistry.PollRecord poll = registry.votePoll(room, pollId, ctx.getUsername(), optIdx);
+                    if (poll != null) broadcastPollUpdate(poll);
+                }
+                break;
+
+            case ProtocolConstants.CMD_TASK_ADD:
+                if (parts.length >= 3 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    String text = DataPersistenceManager.decodeField(parts[2].trim());
+                    if (!text.isEmpty() && text.length() <= 200) {
+                        registry.addTask(room, ctx.getUsername(), text);
+                        broadcastTaskList(room);
+                    }
+                }
+                break;
+
+            case ProtocolConstants.CMD_TASK_TOGGLE:
+                if (parts.length >= 3 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    if (registry.toggleTask(room, parts[2].trim())) {
+                        broadcastTaskList(room);
+                    }
+                }
+                break;
+
+            case ProtocolConstants.CMD_TASK_DELETE:
+                if (parts.length >= 3 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    if (registry.deleteTask(room, parts[2].trim())) {
+                        broadcastTaskList(room);
+                    }
+                }
+                break;
+
+            case ProtocolConstants.CMD_WB_STROKE:
+                if (parts.length >= 5 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    String colorHex = parts[2].trim();
+                    String width = parts[3].trim();
+                    String points = parts[4].trim();
+                    if (points.length() > 16000) break;
+                    String strokeWire = ProtocolConstants.EVT_WB_STROKE + ProtocolConstants.DELIMITER + room
+                        + ProtocolConstants.DELIMITER + colorHex + ProtocolConstants.DELIMITER + width
+                        + ProtocolConstants.DELIMITER + points;
+                    registry.addWhiteboardStroke(room, strokeWire);
+                    broadcastToRoom(room, strokeWire);
+                }
+                break;
+
+            case ProtocolConstants.CMD_WB_CLEAR:
+                if (parts.length >= 2 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    registry.clearWhiteboard(room);
+                    broadcastToRoom(room, ProtocolConstants.EVT_WB_CLEAR + ProtocolConstants.DELIMITER + room);
+                }
+                break;
+
+            case ProtocolConstants.CMD_WB_SYNC:
+                if (parts.length >= 2 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    if (!requireExistingRoom(ctx, room)) break;
+                    for (String stroke : registry.getWhiteboardStrokes(room)) {
+                        sendDirectMessage(ctx, stroke);
+                    }
+                }
+                break;
+
             case ProtocolConstants.CMD_DELETE_FILE:
                 if (parts.length >= 3 && ctx.isAuthenticated()) {
                     String room = parts[1].trim();
@@ -532,6 +648,74 @@ public class NioChatServer {
     // ------------------------------------------------------------------
     // Workspace snapshot helpers (rooms / pins / history / vault)
     // ------------------------------------------------------------------
+
+    private void sendRoomCollaborationSnapshot(ClientChannelContext ctx, String room) {
+        SafeRoomRegistry.RoomTimerState timer = registry.getRoomTimer(room);
+        if (timer != null && !"IDLE".equals(timer.state)) {
+            sendDirectMessage(ctx, formatTimerFrame(room, timer));
+        }
+        sendTaskList(ctx, room);
+        for (SafeRoomRegistry.PollRecord poll : registry.getRoomPolls(room)) {
+            sendDirectMessage(ctx, formatPollFrame(poll, ctx.getUsername()));
+        }
+    }
+
+    private static String formatTimerFrame(String room, SafeRoomRegistry.RoomTimerState timer) {
+        return ProtocolConstants.EVT_TIMER_SYNC + ProtocolConstants.DELIMITER + room
+            + ProtocolConstants.DELIMITER + timer.state
+            + ProtocolConstants.DELIMITER + timer.endEpochMs
+            + ProtocolConstants.DELIMITER + timer.remainingSec
+            + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(timer.label);
+    }
+
+    private static String formatPollFrame(SafeRoomRegistry.PollRecord poll, String forUser) {
+        int[] counts = poll.counts();
+        Integer myVote = forUser == null ? null : poll.votes.get(forUser.toLowerCase());
+        StringBuilder sb = new StringBuilder();
+        sb.append(ProtocolConstants.EVT_POLL_UPDATE)
+            .append(ProtocolConstants.DELIMITER).append(poll.room)
+            .append(ProtocolConstants.DELIMITER).append(poll.pollId)
+            .append(ProtocolConstants.DELIMITER).append(DataPersistenceManager.encodeField(poll.creator))
+            .append(ProtocolConstants.DELIMITER).append(DataPersistenceManager.encodeField(poll.question))
+            .append(ProtocolConstants.DELIMITER).append(poll.correctIdx)
+            .append(ProtocolConstants.DELIMITER).append(poll.options.size());
+        for (int i = 0; i < poll.options.size(); i++) {
+            sb.append(ProtocolConstants.DELIMITER)
+                .append(DataPersistenceManager.encodeField(poll.options.get(i)))
+                .append(":")
+                .append(counts[i]);
+        }
+        sb.append(ProtocolConstants.DELIMITER).append(myVote == null ? -1 : myVote);
+        return sb.toString();
+    }
+
+    private void broadcastPollUpdate(SafeRoomRegistry.PollRecord poll) {
+        for (ClientChannelContext target : allContexts) {
+            if (target.isAuthenticated() && poll.room.equalsIgnoreCase(target.getCurrentRoom())) {
+                sendDirectMessage(target, formatPollFrame(poll, target.getUsername()));
+            }
+        }
+    }
+
+    private String formatTaskListFrame(String room) {
+        List<DataPersistenceManager.TaskRecord> list = registry.getTasks(room);
+        StringBuilder sb = new StringBuilder();
+        sb.append(ProtocolConstants.EVT_TASK_LIST)
+            .append(ProtocolConstants.DELIMITER).append(room)
+            .append(ProtocolConstants.DELIMITER).append(list.size());
+        for (DataPersistenceManager.TaskRecord t : list) {
+            sb.append(ProtocolConstants.DELIMITER).append(DataPersistenceManager.encodeField(t.toLine()));
+        }
+        return sb.toString();
+    }
+
+    private void sendTaskList(ClientChannelContext ctx, String room) {
+        sendDirectMessage(ctx, formatTaskListFrame(room));
+    }
+
+    private void broadcastTaskList(String room) {
+        broadcastToRoom(room, formatTaskListFrame(room));
+    }
 
     /** {@code ROOM_LIST|<room>:<topic>|...} - one frame listing every persisted room. */
     public void sendRoomList(ClientChannelContext ctx) {

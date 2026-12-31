@@ -200,6 +200,12 @@ public class MainHubFrame extends JFrame {
     private final JLabel searchCountLabel = new JLabel("");
     private String activeSearchQuery = "";
 
+    // Phase 3 collaboration UI
+    private StudyTimerBar studyTimerBar;
+    private ChecklistPanel checklistPanel;
+    private WhiteboardDialog whiteboardDialog;
+    private final Map<String, PollCard> activePollCards = new LinkedHashMap<>();
+
     // Vault search (FileSearchCallable)
     private String pendingVaultQuery = "";
     private Timer vaultSearchTimer;
@@ -405,8 +411,16 @@ public class MainHubFrame extends JFrame {
         pinnedBanner.add(unpinBtn, BorderLayout.EAST);
         pinnedBanner.setVisible(false);
 
+        studyTimerBar = new StudyTimerBar(
+            (action, durationSec, label) -> sendNioFrame(ProtocolConstants.CMD_TIMER + ProtocolConstants.DELIMITER
+                + currentRoom + ProtocolConstants.DELIMITER + action + ProtocolConstants.DELIMITER
+                + durationSec + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(label)),
+            () -> ToastNotification.show(MainHubFrame.this, "Timer Complete",
+                "Session finished in " + currentRoom + "!", ToastNotification.Type.INFO)
+        );
         topBannerHost.add(reconnectBanner);
         topBannerHost.add(pinnedBanner);
+        topBannerHost.add(studyTimerBar);
         return topBannerHost;
     }
 
@@ -470,6 +484,8 @@ public class MainHubFrame extends JFrame {
         if (nioConnection != null) nioConnection.disconnect();
         SwingUtilities.invokeLater(membersList::repaint);
         if (drawerAnimation != null) drawerAnimation.stop();
+        if (studyTimerBar != null) studyTimerBar.stopTimer();
+        if (whiteboardDialog != null) whiteboardDialog.dispose();
         simulateTamperEnabled = false;
         inspectorPanel.resetTamper();
         pulses.shutdownNow();
@@ -842,6 +858,21 @@ public class MainHubFrame extends JFrame {
         JPanel actionPills = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         actionPills.setOpaque(false);
 
+        PillButton timerBtn = new PillButton("Timer", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_MUTED, 14);
+        timerBtn.setFont(ThemeColors.FONT_MUTED);
+        timerBtn.setToolTipText("Synced room Pomodoro timer");
+        timerBtn.addActionListener(e -> { if (studyTimerBar != null) studyTimerBar.toggleOpen(); });
+
+        PillButton pollBtn = new PillButton("Poll", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_MUTED, 14);
+        pollBtn.setFont(ThemeColors.FONT_MUTED);
+        pollBtn.setToolTipText("Create a live poll or quiz");
+        pollBtn.addActionListener(e -> promptCreatePoll());
+
+        PillButton boardBtn = new PillButton("Board", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_MUTED, 14);
+        boardBtn.setFont(ThemeColors.FONT_MUTED);
+        boardBtn.setToolTipText("Open collaborative room whiteboard");
+        boardBtn.addActionListener(e -> openWhiteboard());
+
         PillButton searchBtn = new PillButton("Search", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_MUTED, 14);
         searchBtn.setFont(ThemeColors.FONT_MUTED);
         searchBtn.setIcon(new VectorIcon(VectorIcon.Kind.SEARCH, 16, ThemeColors.TEXT_MUTED));
@@ -852,6 +883,9 @@ public class MainHubFrame extends JFrame {
         shareFileTopBtn.setIcon(new VectorIcon(VectorIcon.Kind.FOLDER, 16, ThemeColors.TEXT_PRIMARY));
         shareFileTopBtn.addActionListener(e -> chooseAndUploadFile());
 
+        actionPills.add(timerBtn);
+        actionPills.add(pollBtn);
+        actionPills.add(boardBtn);
         actionPills.add(searchBtn);
         actionPills.add(shareFileTopBtn);
 
@@ -1217,6 +1251,8 @@ public class MainHubFrame extends JFrame {
                 downloadItem.addActionListener(ev -> downloadFile(record.getRoom(), dlKey, record.getFilename(), null));
                 JMenuItem openItem = new JMenuItem("Download & Open");
                 openItem.addActionListener(ev -> downloadAndOpen(record.getRoom(), dlKey, record.getFilename()));
+                JMenuItem previewItem = new JMenuItem("Preview");
+                previewItem.addActionListener(ev -> previewVaultRecord(record));
                 JMenuItem copySha = new JMenuItem("Copy SHA-256");
                 copySha.addActionListener(ev -> {
                     Toolkit.getDefaultToolkit().getSystemClipboard().setContents(
@@ -1225,6 +1261,7 @@ public class MainHubFrame extends JFrame {
                 });
                 menu.add(downloadItem);
                 menu.add(openItem);
+                menu.add(previewItem);
                 menu.add(copySha);
                 boolean canDelete = record.getUploader().equalsIgnoreCase(session.username)
                     || ProtocolConstants.ROLE_MODERATOR.equalsIgnoreCase(session.role);
@@ -1255,8 +1292,24 @@ public class MainHubFrame extends JFrame {
         vaultPanel.add(vaultTop, BorderLayout.NORTH);
         vaultPanel.add(vaultScroll, BorderLayout.CENTER);
 
+        checklistPanel = new ChecklistPanel(
+            text -> sendNioFrame(ProtocolConstants.CMD_TASK_ADD + ProtocolConstants.DELIMITER
+                + currentRoom + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(text)),
+            taskId -> sendNioFrame(ProtocolConstants.CMD_TASK_TOGGLE + ProtocolConstants.DELIMITER
+                + currentRoom + ProtocolConstants.DELIMITER + taskId),
+            taskId -> sendNioFrame(ProtocolConstants.CMD_TASK_DELETE + ProtocolConstants.DELIMITER
+                + currentRoom + ProtocolConstants.DELIMITER + taskId)
+        );
+        javax.swing.JTabbedPane lowerTabs = new javax.swing.JTabbedPane();
+        lowerTabs.setUI(new com.studyhub.ui.theme.WorkspaceTabsUI());
+        lowerTabs.setFont(ThemeColors.FONT_BOLD);
+        lowerTabs.setBackground(ThemeColors.BG_PANEL);
+        lowerTabs.setForeground(ThemeColors.TEXT_PRIMARY);
+        lowerTabs.addTab("Vault", vaultPanel);
+        lowerTabs.addTab("Checklist", checklistPanel);
+
         right.add(membersPanel);
-        right.add(vaultPanel);
+        right.add(lowerTabs);
 
         return right;
     }
@@ -1502,6 +1555,49 @@ public class MainHubFrame extends JFrame {
                         renderSystemNotice(parts[1]);
                     }
                     break;
+
+                case ProtocolConstants.EVT_TIMER_SYNC:
+                    // TIMER_SYNC|<room>|<state>|<endEpochMs>|<remainingSec>|<label>
+                    if (parts.length >= 6 && parts[1].equalsIgnoreCase(currentRoom) && studyTimerBar != null) {
+                        long endMs = 0L;
+                        int remSec = 0;
+                        try { endMs = Long.parseLong(parts[3]); } catch (NumberFormatException ignored) {}
+                        try { remSec = Integer.parseInt(parts[4]); } catch (NumberFormatException ignored) {}
+                        studyTimerBar.applySync(parts[2], endMs, remSec, DataPersistenceManager.decodeField(parts[5]));
+                    }
+                    break;
+
+                case ProtocolConstants.EVT_POLL_UPDATE:
+                    if (parts.length >= 8 && parts[1].equalsIgnoreCase(currentRoom)) {
+                        handlePollUpdate(parts);
+                    }
+                    break;
+
+                case ProtocolConstants.EVT_TASK_LIST:
+                    if (parts.length >= 3 && parts[1].equalsIgnoreCase(currentRoom) && checklistPanel != null) {
+                        List<DataPersistenceManager.TaskRecord> list = new ArrayList<>();
+                        for (int i = 3; i < parts.length; i++) {
+                            DataPersistenceManager.TaskRecord rec = DataPersistenceManager.TaskRecord.fromLine(
+                                DataPersistenceManager.decodeField(parts[i]));
+                            if (rec != null) list.add(rec);
+                        }
+                        checklistPanel.updateTasks(list);
+                    }
+                    break;
+
+                case ProtocolConstants.EVT_WB_STROKE:
+                    if (parts.length >= 5 && parts[1].equalsIgnoreCase(currentRoom) && whiteboardDialog != null) {
+                        int w = 4;
+                        try { w = Integer.parseInt(parts[3]); } catch (NumberFormatException ignored) {}
+                        whiteboardDialog.applyRemoteStroke(parts[2], w, parts[4]);
+                    }
+                    break;
+
+                case ProtocolConstants.EVT_WB_CLEAR:
+                    if (parts.length >= 2 && parts[1].equalsIgnoreCase(currentRoom) && whiteboardDialog != null) {
+                        whiteboardDialog.clearCanvasLocal();
+                    }
+                    break;
             }
         });
     }
@@ -1705,9 +1801,13 @@ public class MainHubFrame extends JFrame {
         chatFeedPanel.revalidate();
         chatFeedPanel.repaint();
         messageCards.clear();
+        activePollCards.clear();
         lastSender = "";
         vaultModel.clear();
         allRoomFiles.clear();
+        if (checklistPanel != null) checklistPanel.updateTasks(List.of());
+        if (studyTimerBar != null) studyTimerBar.applySync("IDLE", 0L, 0, "Focus");
+        if (whiteboardDialog != null) { whiteboardDialog.dispose(); whiteboardDialog = null; }
 
         // Entering a room clears its unread badge
         unreadByRoom.remove(newRoom);
@@ -3088,6 +3188,30 @@ public class MainHubFrame extends JFrame {
         body.add(Box.createVerticalStrut(8));
         PillButton security = new PillButton("Connection Security", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_PRIMARY, 10);
         security.setIcon(new VectorIcon(VectorIcon.Kind.LOCK, 16, ThemeColors.STATUS_ONLINE)); security.addActionListener(e -> showTlsCertDialog()); body.add(security);
+        body.add(Box.createVerticalStrut(8));
+        PillButton exportTranscript = new PillButton("Export Room Transcript", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_PRIMARY, 10);
+        exportTranscript.addActionListener(e -> exportRoomTranscript()); body.add(exportTranscript);
+        body.add(Box.createVerticalStrut(8));
+        PillButton exportVault = new PillButton("Export Vault as ZIP", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_PRIMARY, 10);
+        exportVault.addActionListener(e -> exportVaultAsZip()); body.add(exportVault);
+        body.add(Box.createVerticalStrut(8));
+        PillButton changePass = new PillButton("Change Password", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.TEXT_PRIMARY, 10);
+        changePass.addActionListener(e -> showChangePasswordDialog()); body.add(changePass);
+        if (session.hosting && StudyHubClientMain.hostedWorkspaceName() != null) {
+            body.add(Box.createVerticalStrut(8));
+            PillButton stopHost = new PillButton("Stop Hosting Workspace", ThemeColors.BG_INPUT, ThemeColors.BG_HOVER, ThemeColors.STATUS_DANGER, 10);
+            stopHost.addActionListener(e -> {
+                int c = JOptionPane.showConfirmDialog(dialog, "Stop hosting this workspace for everyone on your Wi-Fi?",
+                    "Stop Hosting", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (c == JOptionPane.YES_OPTION) {
+                    StudyHubClientMain.stopHostedWorkspace();
+                    session.hosting = false;
+                    dialog.dispose();
+                    ToastNotification.show(this, "Hosting Stopped", "The embedded workspace host has been stopped.", ToastNotification.Type.INFO);
+                }
+            });
+            body.add(stopHost);
+        }
         body.add(Box.createVerticalStrut(16));
         javax.swing.JCheckBox diagnostics = new javax.swing.JCheckBox("Developer Diagnostics", inspectorExpanded);
         diagnostics.addActionListener(e -> setDiagnostics(diagnostics.isSelected())); body.add(diagnostics);
@@ -3096,6 +3220,240 @@ public class MainHubFrame extends JFrame {
         logout.addActionListener(e -> { dialog.dispose(); switchUser(); }); body.add(logout);
         for (Component child : body.getComponents()) if (child instanceof JComponent component) component.setAlignmentX(0);
         dialog.setContentPane(body); dialog.getRootPane().setDefaultButton(save); dialog.pack(); dialog.setLocationRelativeTo(this); dialog.setVisible(true);
+    }
+
+    private void promptCreatePoll() {
+        if (currentRoom.startsWith("DM:")) return;
+        JPanel p = new JPanel();
+        p.setLayout(new BoxLayout(p, BoxLayout.Y_AXIS));
+        JTextField qField = new JTextField(24);
+        JTextField optsField = new JTextField("Option A, Option B, Option C", 24);
+        JTextField correctField = new JTextField(6);
+        p.add(new JLabel("Question:"));
+        p.add(qField);
+        p.add(Box.createVerticalStrut(6));
+        p.add(new JLabel("Options (comma-separated, 2–8):"));
+        p.add(optsField);
+        p.add(Box.createVerticalStrut(6));
+        p.add(new JLabel("Quiz Mode correct option # (1-based, optional):"));
+        p.add(correctField);
+        if (JOptionPane.showConfirmDialog(this, p, "Create Live Poll / Quiz",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
+        String question = qField.getText().trim();
+        String[] rawOpts = optsField.getText().split(",");
+        List<String> opts = new ArrayList<>();
+        for (String o : rawOpts) {
+            if (!o.trim().isEmpty()) opts.add(o.trim());
+        }
+        if (question.isEmpty() || opts.size() < 2) {
+            ToastNotification.show(this, "Invalid poll", "Enter a question and at least 2 options.", ToastNotification.Type.WARNING);
+            return;
+        }
+        int correctIdx = -1;
+        String corr = correctField.getText().trim();
+        if (!corr.isEmpty()) {
+            try {
+                int parsed = Integer.parseInt(corr) - 1;
+                if (parsed >= 0 && parsed < opts.size()) correctIdx = parsed;
+            } catch (NumberFormatException ignored) {}
+        }
+        StringBuilder cmd = new StringBuilder(ProtocolConstants.CMD_POLL_CREATE)
+            .append(ProtocolConstants.DELIMITER).append(currentRoom)
+            .append(ProtocolConstants.DELIMITER).append(DataPersistenceManager.encodeField(question))
+            .append(ProtocolConstants.DELIMITER).append(correctIdx);
+        for (String o : opts) {
+            cmd.append(ProtocolConstants.DELIMITER).append(DataPersistenceManager.encodeField(o));
+        }
+        sendNioFrame(cmd.toString());
+    }
+
+    private void handlePollUpdate(String[] parts) {
+        String room = parts[1];
+        String pollId = parts[2];
+        String creator = DataPersistenceManager.decodeField(parts[3]);
+        String question = DataPersistenceManager.decodeField(parts[4]);
+        int correctIdx = -1;
+        int optCount = 0;
+        try { correctIdx = Integer.parseInt(parts[5]); } catch (NumberFormatException ignored) {}
+        try { optCount = Integer.parseInt(parts[6]); } catch (NumberFormatException ignored) {}
+        List<String> options = new ArrayList<>();
+        List<Integer> votes = new ArrayList<>();
+        for (int i = 0; i < optCount && (7 + i) < parts.length; i++) {
+            String item = parts[7 + i];
+            int sep = item.lastIndexOf(':');
+            if (sep >= 0) {
+                options.add(DataPersistenceManager.decodeField(item.substring(0, sep)));
+                int v = 0;
+                try { v = Integer.parseInt(item.substring(sep + 1)); } catch (NumberFormatException ignored) {}
+                votes.add(v);
+            }
+        }
+        int myVote = -1;
+        if (7 + optCount < parts.length) {
+            try { myVote = Integer.parseInt(parts[7 + optCount]); } catch (NumberFormatException ignored) {}
+        }
+        PollCard existing = activePollCards.get(pollId);
+        if (existing != null) {
+            existing.update(creator, question, correctIdx, options, votes, myVote);
+        } else {
+            PollCard card = new PollCard(pollId, creator, question, correctIdx, options, votes, myVote,
+                idx -> sendNioFrame(ProtocolConstants.CMD_POLL_VOTE + ProtocolConstants.DELIMITER
+                    + room + ProtocolConstants.DELIMITER + pollId + ProtocolConstants.DELIMITER + idx));
+            activePollCards.put(pollId, card);
+            chatFeedPanel.remove(emptyRoom);
+            appendCard(card);
+        }
+    }
+
+    private void openWhiteboard() {
+        if (currentRoom.startsWith("DM:")) return;
+        if (whiteboardDialog == null) {
+            whiteboardDialog = new WhiteboardDialog(this, currentRoom, new WhiteboardDialog.StrokeListener() {
+                @Override public void onStroke(String colorHex, int width, String points) {
+                    sendNioFrame(ProtocolConstants.CMD_WB_STROKE + ProtocolConstants.DELIMITER
+                        + currentRoom + ProtocolConstants.DELIMITER + colorHex + ProtocolConstants.DELIMITER
+                        + width + ProtocolConstants.DELIMITER + points);
+                }
+                @Override public void onClear() {
+                    sendNioFrame(ProtocolConstants.CMD_WB_CLEAR + ProtocolConstants.DELIMITER + currentRoom);
+                }
+            });
+            sendNioFrame(ProtocolConstants.CMD_WB_SYNC + ProtocolConstants.DELIMITER + currentRoom);
+        }
+        whiteboardDialog.setVisible(true);
+        whiteboardDialog.toFront();
+    }
+
+    private void previewVaultRecord(SharedFileRecord record) {
+        File local = new File(FileTransferClient.getUserDownloadDir(session.username), record.getFilename());
+        File uploaded = uploadedLocalFiles.get(fileKey(record.getRoom(), record.getFilename()));
+        File existing = uploaded != null && uploaded.isFile() ? uploaded : (local.isFile() ? local : null);
+        if (existing != null) {
+            if (FilePreviewDialog.supports(existing)) FilePreviewDialog.showPreview(this, existing);
+            else openFile(existing);
+            return;
+        }
+        transferManager.submit(() -> {
+            FileTransferClient client = new FileTransferClient(session.host, session.filePort,
+                session.sessionToken, inspectorPanel::logEvent);
+            FileTransferClient.TransferResult res = client.downloadToFile(record.getRoom(), vaultDownloadKey(record), local, null);
+            SwingUtilities.invokeLater(() -> {
+                if (res.success && res.savedFile != null) {
+                    if (FilePreviewDialog.supports(res.savedFile)) FilePreviewDialog.showPreview(this, res.savedFile);
+                    else openFile(res.savedFile);
+                } else {
+                    ToastNotification.show(this, "Preview Failed", res.message, ToastNotification.Type.ERROR);
+                }
+            });
+        });
+    }
+
+    private void exportRoomTranscript() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new File(currentRoom.replace("#", "").replace(":", "_") + "-transcript.md"));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        File target = chooser.getSelectedFile();
+        boolean html = target.getName().toLowerCase().endsWith(".html");
+        StringBuilder sb = new StringBuilder();
+        if (html) {
+            sb.append("<!doctype html><html><meta charset='utf-8'><title>").append(escapeHtml(currentRoom))
+                .append("</title><body style='font-family:sans-serif;max-width:800px;margin:24px auto;'>")
+                .append("<h1>").append(escapeHtml(currentRoom)).append("</h1>");
+            for (MessageCard c : messageCards) {
+                sb.append("<p><b>").append(escapeHtml(displayNameFor(c.sender))).append("</b> ")
+                    .append("<small>").append(escapeHtml(c.time)).append("</small><br>")
+                    .append(escapeHtml(c.text).replace("\n", "<br>")).append("</p>");
+            }
+            sb.append("</body></html>");
+        } else {
+            sb.append("# ").append(currentRoom).append("\n\n");
+            for (MessageCard c : messageCards) {
+                sb.append("**").append(displayNameFor(c.sender)).append("** `").append(c.time).append("`\n")
+                    .append(c.text).append("\n\n");
+            }
+        }
+        try {
+            java.nio.file.Files.writeString(target.toPath(), sb.toString(), java.nio.charset.StandardCharsets.UTF_8);
+            ToastNotification.show(this, "Transcript Exported", target.getName(), ToastNotification.Type.SUCCESS);
+        } catch (Exception e) {
+            ToastNotification.show(this, "Export Failed", e.getMessage(), ToastNotification.Type.ERROR);
+        }
+    }
+
+    private void exportVaultAsZip() {
+        if (allRoomFiles.isEmpty()) {
+            ToastNotification.show(this, "Vault Empty", "No files in " + currentRoom + " to export.", ToastNotification.Type.INFO);
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new File(currentRoom.replace("#", "").replace(":", "_") + "-vault.zip"));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        File zipTarget = chooser.getSelectedFile();
+        List<SharedFileRecord> snapshot = new ArrayList<>(allRoomFiles);
+        transferManager.submit(() -> {
+            File tmpDir = FileTransferClient.getUserDownloadDir(session.username);
+            FileTransferClient client = new FileTransferClient(session.host, session.filePort,
+                session.sessionToken, inspectorPanel::logEvent);
+            try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(
+                    new java.io.FileOutputStream(zipTarget))) {
+                int added = 0;
+                for (SharedFileRecord rec : snapshot) {
+                    File local = new File(tmpDir, rec.getFilename());
+                    File source = local.isFile() ? local : null;
+                    if (source == null) {
+                        File dl = FileNameUtils.uniqueFile(tmpDir, rec.getFilename());
+                        FileTransferClient.TransferResult r = client.downloadToFile(rec.getRoom(), vaultDownloadKey(rec), dl, null);
+                        if (r.success) source = r.savedFile;
+                    }
+                    if (source != null && source.isFile()) {
+                        zos.putNextEntry(new java.util.zip.ZipEntry(added + "_" + rec.getFilename()));
+                        java.nio.file.Files.copy(source.toPath(), zos);
+                        zos.closeEntry();
+                        added++;
+                    }
+                }
+                final int count = added;
+                SwingUtilities.invokeLater(() -> ToastNotification.show(this, "Vault Exported",
+                    "Bundled " + count + " file(s) into " + zipTarget.getName(), ToastNotification.Type.SUCCESS));
+            } catch (Exception e) {
+                SwingUtilities.invokeLater(() -> ToastNotification.show(this, "ZIP Export Failed",
+                    e.getMessage(), ToastNotification.Type.ERROR));
+            }
+        });
+    }
+
+    private void showChangePasswordDialog() {
+        JPanel p = new JPanel();
+        p.setLayout(new BoxLayout(p, BoxLayout.Y_AXIS));
+        javax.swing.JPasswordField oldField = new javax.swing.JPasswordField(18);
+        javax.swing.JPasswordField newField = new javax.swing.JPasswordField(18);
+        javax.swing.JPasswordField confField = new javax.swing.JPasswordField(18);
+        p.add(new JLabel("Current password:")); p.add(oldField);
+        p.add(Box.createVerticalStrut(6));
+        p.add(new JLabel("New password (min 6 chars):")); p.add(newField);
+        p.add(Box.createVerticalStrut(6));
+        p.add(new JLabel("Confirm new password:")); p.add(confField);
+        if (JOptionPane.showConfirmDialog(this, p, "Change Password",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
+        String oldPw = new String(oldField.getPassword());
+        String newPw = new String(newField.getPassword());
+        String confPw = new String(confField.getPassword());
+        if (newPw.length() < 6 || !newPw.equals(confPw)) {
+            ToastNotification.show(this, "Invalid password", "New passwords must match and be at least 6 characters.", ToastNotification.Type.WARNING);
+            return;
+        }
+        new Thread(() -> {
+            TlsAuthClient client = new TlsAuthClient(session.host, session.tlsPort, inspectorPanel::logEvent);
+            TlsAuthClient.RegisterResult res = client.changePassword(session.username, oldPw, newPw);
+            SwingUtilities.invokeLater(() -> {
+                if (res.success) {
+                    session.passwordSha256 = CryptoIntegrityService.computeSha256(newPw);
+                    ToastNotification.show(this, "Password Updated", "Your password was changed securely over TLS.", ToastNotification.Type.SUCCESS);
+                } else {
+                    ToastNotification.show(this, "Password Change Failed", res.errorMessage, ToastNotification.Type.ERROR);
+                }
+            });
+        }, "Change-Password").start();
     }
 
     private void showTlsCertDialog() {
