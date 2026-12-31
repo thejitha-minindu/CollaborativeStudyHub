@@ -33,6 +33,7 @@ public class SafeRoomRegistry {
         private volatile String presenceStatus;
         private volatile long lastPulseTimestamp;
         private volatile String displayName;
+        private volatile java.net.InetAddress remoteAddress;
 
         public UserSession(String sessionToken, String username, String role, String aesKeyBase64) {
             this.sessionToken = sessionToken;
@@ -57,6 +58,8 @@ public class SafeRoomRegistry {
         public void updatePulseTimestamp() { this.lastPulseTimestamp = System.currentTimeMillis(); }
         public String getDisplayName() { return displayName; }
         public void setDisplayName(String displayName) { this.displayName = displayName; }
+        public java.net.InetAddress getRemoteAddress() { return remoteAddress; }
+        public void setRemoteAddress(java.net.InetAddress remoteAddress) { this.remoteAddress = remoteAddress; }
     }
 
     private final Object stateLock = new Object();
@@ -159,6 +162,10 @@ public class SafeRoomRegistry {
         return persistence.updateProfile(username, displayName, role);
     }
 
+    public boolean updatePassword(String username, String newClientSha256) {
+        return persistence.updatePassword(username, newClientSha256);
+    }
+
     // ------------------------------------------------------------------
     // Sessions
     // ------------------------------------------------------------------
@@ -179,7 +186,8 @@ public class SafeRoomRegistry {
 
             activeSessionsByToken.put(token, session);
             activeSessionsByUsername.put(username.toLowerCase(), session);
-            addUserToRoom(username, session.getCurrentRoom());
+            // Room membership is added only once the client completes NIO CMD_HELLO,
+            // preventing ghost entries if login succeeds on TLS 9443 but NIO 9000 fails.
             return session;
         }
     }
@@ -369,12 +377,46 @@ public class SafeRoomRegistry {
         persistence.removeVaultEntry(record.getFileId());
     }
 
-    /** Persist-backed lookup used by the download path to map display name -> stored name. */
-    public SharedFileRecord findFile(String room, String filename) {
+    /** Marks active room members idle when no UDP pulse has arrived within {@code idleTimeoutMs}. */
+    public List<String[]> markIdleSessions(long idleTimeoutMs) {
+        List<String[]> transitions = new ArrayList<>();
+        long cutoff = System.currentTimeMillis() - idleTimeoutMs;
+        synchronized (stateLock) {
+            for (Map.Entry<String, Set<String>> entry : roomMemberships.entrySet()) {
+                String room = entry.getKey();
+                for (String username : entry.getValue()) {
+                    UserSession session = activeSessionsByUsername.get(username.toLowerCase());
+                    if (session == null) continue;
+                    String st = session.getPresenceStatus();
+                    boolean transitionable = ProtocolConstants.STATUS_ONLINE.equalsIgnoreCase(st)
+                        || ProtocolConstants.STATUS_AVAILABLE.equalsIgnoreCase(st)
+                        || ProtocolConstants.STATUS_TYPING.equalsIgnoreCase(st);
+                    if (transitionable && session.getLastPulseTimestamp() < cutoff) {
+                        session.setPresenceStatus(ProtocolConstants.STATUS_IDLE);
+                        transitions.add(new String[]{room, session.getUsername()});
+                    }
+                }
+            }
+        }
+        return transitions;
+    }
+
+    /** Persist-backed lookup matching fileId first, then storedFilename, then display filename. */
+    public SharedFileRecord findFile(String room, String identifier) {
+        if (identifier == null || identifier.isEmpty()) return null;
         synchronized (stateLock) {
             for (SharedFileRecord record : fileCatalog) {
-                if (record.getRoom().equalsIgnoreCase(room)
-                    && (record.getFilename().equalsIgnoreCase(filename) || record.getStoredFilename().equalsIgnoreCase(filename))) {
+                if (record.getRoom().equalsIgnoreCase(room) && identifier.equals(record.getFileId())) {
+                    return record;
+                }
+            }
+            for (SharedFileRecord record : fileCatalog) {
+                if (record.getRoom().equalsIgnoreCase(room) && record.getStoredFilename().equalsIgnoreCase(identifier)) {
+                    return record;
+                }
+            }
+            for (SharedFileRecord record : fileCatalog) {
+                if (record.getRoom().equalsIgnoreCase(room) && record.getFilename().equalsIgnoreCase(identifier)) {
                     return record;
                 }
             }

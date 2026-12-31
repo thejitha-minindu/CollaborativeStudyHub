@@ -49,6 +49,8 @@ public class NioChatServer {
 
     private final Map<String, ClientChannelContext> contextsByUsername = new ConcurrentHashMap<>();
     private final Set<ClientChannelContext> allContexts = ConcurrentHashMap.newKeySet();
+    private final java.util.Queue<ClientChannelContext> pendingWriteOps = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private long lastIdleSweepMs = System.currentTimeMillis();
 
     private Selector selector;
     private ServerSocketChannel serverChannel;
@@ -91,11 +93,35 @@ public class NioChatServer {
         ));
     }
 
+    private void drainPendingWriteOps() {
+        ClientChannelContext ctx;
+        while ((ctx = pendingWriteOps.poll()) != null) {
+            SocketChannel ch = ctx.getChannel();
+            if (ch != null && ch.isOpen() && !ctx.getOutboundQueue().isEmpty()) {
+                SelectionKey key = ch.keyFor(selector);
+                if (key != null && key.isValid()) {
+                    key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
+                }
+            }
+        }
+    }
+
     private void runEventLoop() {
         while (running) {
             try {
+                drainPendingWriteOps();
                 int readyChannels = selector.select(500);
                 if (!running) break;
+                drainPendingWriteOps();
+
+                long now = System.currentTimeMillis();
+                if (now - lastIdleSweepMs >= 30_000L) {
+                    lastIdleSweepMs = now;
+                    for (String[] idle : registry.markIdleSessions(NetworkConfig.SESSION_IDLE_TIMEOUT_MS)) {
+                        broadcastPresenceUpdate(idle[0], idle[1], ProtocolConstants.STATUS_IDLE);
+                    }
+                }
+
                 if (readyChannels == 0) continue;
 
                 Set<SelectionKey> selectedKeys = selector.selectedKeys();
@@ -231,6 +257,13 @@ public class NioChatServer {
                         ctx.setCurrentRoom(session.getCurrentRoom());
                         ctx.setAuthenticated(true);
                         ctx.setRole(session.getRole());
+                        try {
+                            if (ctx.getChannel().getRemoteAddress() instanceof InetSocketAddress isa) {
+                                session.setRemoteAddress(isa.getAddress());
+                            }
+                        } catch (IOException ignored) {}
+                        session.updatePulseTimestamp();
+                        registry.addUserToRoom(session.getUsername(), session.getCurrentRoom());
 
                         ClientChannelContext previous = contextsByUsername.put(session.getUsername().toLowerCase(), ctx);
                         if (previous != null && previous != ctx) {
@@ -385,22 +418,7 @@ public class NioChatServer {
                     if (ProtocolConstants.ENC_PLAIN.equalsIgnoreCase(encFlag)) {
                         Matcher matcher = URL_PATTERN.matcher(content);
                         if (matcher.find()) {
-                            String url = matcher.group();
-                            concurrentEngine.execute(() -> {
-                                try {
-                                    com.studyhub.concurrent.LinkPreview preview = new com.studyhub.concurrent.LinkPreviewCallable(url).call();
-                                    String linkPayload = ProtocolConstants.EVT_LINK_CARD + ProtocolConstants.DELIMITER +
-                                        room + ProtocolConstants.DELIMITER +
-                                        preview.getRawUrl() + ProtocolConstants.DELIMITER +
-                                        preview.getHostIp() + ProtocolConstants.DELIMITER +
-                                        preview.getStatusCode() + ProtocolConstants.DELIMITER +
-                                        preview.getTitle();
-                                    broadcastToRoom(room, linkPayload);
-                                    persistence.appendHistory(room, new DataPersistenceManager.HistoryEntry(
-                                        ProtocolConstants.HIST_LINK, time, sender, role, encFlag,
-                                        preview.getRawUrl() + "|" + preview.getHostIp() + "|" + preview.getStatusCode() + "|" + preview.getTitle(), ""));
-                                } catch (Exception ignored) {}
-                            });
+                            submitLinkPreviewTask(room, matcher.group(), sender, role, encFlag, time);
                         }
                     }
                 }
@@ -410,8 +428,11 @@ public class NioChatServer {
                 if (parts.length >= 3 && ctx.isAuthenticated()) {
                     String room = parts[1].trim();
                     String filename = DataPersistenceManager.decodeField(parts[2]);
+                    String fileId = parts.length >= 4 ? DataPersistenceManager.decodeField(parts[3]).trim() : "";
                     if (!requireExistingRoom(ctx, room)) break;
-                    SharedFileRecord record = registry.findFile(room, filename);
+                    SharedFileRecord record = !fileId.isEmpty()
+                        ? registry.findFile(room, fileId)
+                        : registry.findFile(room, filename);
                     if (record == null) {
                         sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
                             + filename + " is no longer in this room.");
@@ -435,11 +456,12 @@ public class NioChatServer {
                     }
                     String escapedName = DataPersistenceManager.encodeField(record.getFilename());
                     broadcastToRoom(room, ProtocolConstants.EVT_FILE_REMOVED + ProtocolConstants.DELIMITER + room
-                        + ProtocolConstants.DELIMITER + escapedName + ProtocolConstants.DELIMITER + ctx.getUsername());
+                        + ProtocolConstants.DELIMITER + escapedName + ProtocolConstants.DELIMITER + ctx.getUsername()
+                        + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(record.getFileId()));
                     // Append-only history: record the removal so replays hide the earlier file card.
                     persistence.appendHistory(room, new DataPersistenceManager.HistoryEntry(
                         ProtocolConstants.HIST_FILE_REMOVED, LocalTime.now().format(TIME_FMT), ctx.getUsername(),
-                        ctx.getRole(), ProtocolConstants.ENC_PLAIN, escapedName, ""));
+                        ctx.getRole(), ProtocolConstants.ENC_PLAIN, escapedName, record.getFileId()));
                     telemetrySink.accept(new PacketLogEvent(PacketLogEvent.Module.NIO_SELECTOR,
                         PacketLogEvent.Direction.TX, "File Deleted",
                         "Room: " + room + " | " + record.getFilename() + " by " + ctx.getUsername() + " | " + outcome));
@@ -614,6 +636,70 @@ public class NioChatServer {
         broadcastToRoom(room, payload);
     }
 
+    private void submitLinkPreviewTask(String room, String url, String sender, String role, String encFlag, String time) {
+        telemetrySink.accept(new PacketLogEvent(
+            PacketLogEvent.Module.CONCURRENT_HTTP,
+            PacketLogEvent.Direction.TX,
+            "Link Preview Queued",
+            "URL: " + url + " | Pool active=" + concurrentEngine.getActiveCount()
+                + ", queued=" + concurrentEngine.getQueueSize()
+                + ", completed=" + concurrentEngine.getCompletedTaskCount()
+        ));
+        concurrentEngine.execute(() -> {
+            try {
+                com.studyhub.concurrent.LinkPreview preview = new com.studyhub.concurrent.LinkPreviewCallable(url).call();
+                String linkPayload = ProtocolConstants.EVT_LINK_CARD + ProtocolConstants.DELIMITER +
+                    room + ProtocolConstants.DELIMITER +
+                    preview.getRawUrl() + ProtocolConstants.DELIMITER +
+                    preview.getHostIp() + ProtocolConstants.DELIMITER +
+                    preview.getStatusCode() + ProtocolConstants.DELIMITER +
+                    preview.getTitle();
+                broadcastToRoom(room, linkPayload);
+                persistence.appendHistory(room, new DataPersistenceManager.HistoryEntry(
+                    ProtocolConstants.HIST_LINK, time, sender, role, encFlag,
+                    preview.getRawUrl() + "|" + preview.getHostIp() + "|" + preview.getStatusCode() + "|" + preview.getTitle(), ""));
+                telemetrySink.accept(new PacketLogEvent(
+                    PacketLogEvent.Module.CONCURRENT_HTTP,
+                    PacketLogEvent.Direction.RX,
+                    "Link Preview Resolved",
+                    "DNS=" + preview.getHostIp() + " | HTTP=" + preview.getStatusCode()
+                        + " | Latency=" + preview.getLatencyMs() + "ms | " + preview.getTitle()
+                ));
+            } catch (Exception e) {
+                telemetrySink.accept(new PacketLogEvent(
+                    PacketLogEvent.Module.CONCURRENT_HTTP,
+                    PacketLogEvent.Direction.INTERNAL,
+                    "Link Preview Error",
+                    e.getMessage()
+                ));
+            }
+        });
+    }
+
+    public void broadcastFileAdded(String room, SharedFileRecord record) {
+        String payload = ProtocolConstants.EVT_FILE_ADDED + ProtocolConstants.DELIMITER +
+            room + ProtocolConstants.DELIMITER +
+            record.getFilename() + ProtocolConstants.DELIMITER +
+            record.getFileSize() + ProtocolConstants.DELIMITER +
+            record.getUploader() + ProtocolConstants.DELIMITER +
+            record.getSha256() + ProtocolConstants.DELIMITER +
+            DataPersistenceManager.encodeField(record.getStoredFilename()) + ProtocolConstants.DELIMITER +
+            DataPersistenceManager.encodeField(record.getFileId());
+        broadcastToRoom(room, payload);
+
+        // Journal the file card with the room transcript so it replays for late joiners.
+        persistence.appendHistory(room, new DataPersistenceManager.HistoryEntry(
+            ProtocolConstants.HIST_FILE,
+            LocalTime.now().format(TIME_FMT),
+            record.getUploader(),
+            registry.getRoleForUser(record.getUploader()),
+            ProtocolConstants.ENC_PLAIN,
+            record.getFilename() + "|" + record.getFileSize() + "|" + record.getUploader() + "|" + record.getSha256()
+                + "|" + DataPersistenceManager.encodeField(record.getStoredFilename())
+                + "|" + DataPersistenceManager.encodeField(record.getFileId()),
+            ""));
+    }
+
     public void broadcastFileAdded(String room, String filename, long size, String uploader, String sha256) {
         String payload = ProtocolConstants.EVT_FILE_ADDED + ProtocolConstants.DELIMITER +
             room + ProtocolConstants.DELIMITER +
@@ -641,13 +727,9 @@ public class NioChatServer {
 
     private void enqueueBuffer(ClientChannelContext ctx, ByteBuffer buffer) {
         ctx.queueMessage(buffer);
-        SocketChannel ch = ctx.getChannel();
-        if (ch != null && ch.isOpen() && selector != null && selector.isOpen()) {
-            SelectionKey key = ch.keyFor(selector);
-            if (key != null && key.isValid()) {
-                key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
-                selector.wakeup();
-            }
+        pendingWriteOps.offer(ctx);
+        if (selector != null && selector.isOpen()) {
+            selector.wakeup();
         }
     }
 

@@ -8,8 +8,11 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
+import javax.crypto.Mac;
 import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
@@ -132,5 +135,65 @@ public class CryptoIntegrityService {
             sb.append(String.format("%02x", b));
         }
         return sb.toString();
+    }
+
+    /**
+     * Converts a hex string back into raw bytes.
+     */
+    public static byte[] hexToBytes(String hex) {
+        if (hex == null || (hex.length() & 1) != 0) {
+            throw new IllegalArgumentException("Invalid hex string");
+        }
+        int len = hex.length() / 2;
+        byte[] out = new byte[len];
+        for (int i = 0; i < len; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) throw new IllegalArgumentException("Invalid hex character");
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    /**
+     * Computes HMAC-SHA256 hex digest using the provided UTF-8 secret.
+     */
+    public static String computeHmacSha256(String secret, String message) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return bytesToHex(mac.doFinal((message == null ? "" : message).getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("HMAC-SHA256 unavailable in JVM", e);
+        }
+    }
+
+    /**
+     * Constant-time string equality check for digests and MACs.
+     */
+    public static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null || a.length() != b.length()) return false;
+        int diff = 0;
+        for (int i = 0; i < a.length(); i++) {
+            diff |= a.charAt(i) ^ b.charAt(i);
+        }
+        return diff == 0;
+    }
+
+    /**
+     * Derives a 256-bit key hex string using PBKDF2WithHmacSHA256.
+     */
+    public static String derivePbkdf2(String input, byte[] salt, int iterations) {
+        try {
+            PBEKeySpec spec = new PBEKeySpec((input == null ? "" : input).toCharArray(), salt, iterations, 256);
+            try {
+                SecretKeyFactory skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+                return bytesToHex(skf.generateSecret(spec).getEncoded());
+            } finally {
+                spec.clearPassword();
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("PBKDF2WithHmacSHA256 unavailable in JVM", e);
+        }
     }
 }

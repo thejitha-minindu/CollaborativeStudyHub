@@ -93,6 +93,8 @@ public class VerifyIntegrationTest {
             testFileDeletion();
             System.out.println("\n[PHASE 9] LAN routing, isolated client TLS, TOFU pinning, multi-user encryption, large frames...");
             testLanReliability();
+            System.out.println("\n[PHASE 10] Phase 1 security hardening (PBKDF2, auth tokens, HMAC pulses, SSRF, rate limit)...");
+            testPhase1SecurityHardening(uploadedFileName);
 
             System.out.println("\n======================================================================");
             System.out.println("   >>> ALL 5 NETWORKING MODULE TESTS PASSED WITH 100% SUCCESS! <<<    ");
@@ -696,6 +698,73 @@ public class VerifyIntegrationTest {
         // ---- 10. Clean flush (same call the shutdown hook makes) ----------
         persistence.flush();
         assertTrue(true, "Persistence flush() completed with zero errors");
+    }
+
+    private static void testPhase1SecurityHardening(String existingFile) throws Exception {
+        // 1. New accounts use PBKDF2WithHmacSHA256
+        String pbkdf2User = "pbkdf2_" + System.currentTimeMillis();
+        TlsAuthClient authClient = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null);
+        TlsAuthClient.RegisterResult reg = authClient.register(pbkdf2User, "StrongPass!9", "PBKDF2 User");
+        assertTrue(reg.success, "Registered PBKDF2 test account");
+        DataPersistenceManager.UserRecord rec = DataPersistenceManager.getInstance().getUser(pbkdf2User);
+        assertTrue(rec != null && rec.getSalt().startsWith("pbkdf2$"), "Credential uses PBKDF2 salt format");
+        TlsAuthClient.AuthResult login = authClient.authenticate(pbkdf2User, "StrongPass!9");
+        assertTrue(login.success, "PBKDF2 account authenticates over TLS");
+
+        // 2. Unauthenticated upload / unknown-room upload / unauthenticated download rejected
+        File tmp = File.createTempFile("studyhub_sec_", ".txt");
+        tmp.deleteOnExit();
+        Files.writeString(tmp.toPath(), "security probe");
+        FileTransferClient badTokenClient = new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, "bad-token", null);
+        FileTransferClient.TransferResult unauthUp = badTokenClient.uploadFile("#general", tmp, false);
+        assertTrue(!unauthUp.success && unauthUp.message.toLowerCase().contains("auth"), "Unauthenticated upload rejected");
+
+        FileTransferClient validClient = new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, login.sessionToken, null);
+        FileTransferClient.TransferResult badRoomUp = validClient.uploadFile("#does-not-exist", tmp, false);
+        assertTrue(!badRoomUp.success && badRoomUp.message.toLowerCase().contains("room"), "Upload to unknown room rejected");
+
+        File dlTarget = File.createTempFile("studyhub_sec_dl_", ".txt");
+        dlTarget.delete();
+        FileTransferClient.TransferResult unauthDl = badTokenClient.downloadToFile("#network-programming", existingFile, dlTarget, null);
+        assertTrue(!unauthDl.success && unauthDl.message.toLowerCase().contains("auth"), "Unauthenticated download rejected");
+
+        // 3. Forged HMAC UDP pulse rejected
+        com.studyhub.concurrent.SafeRoomRegistry localReg = new com.studyhub.concurrent.SafeRoomRegistry();
+        com.studyhub.concurrent.SafeRoomRegistry.UserSession localSession = localReg.createSession(pbkdf2User, login.aesKeyBase64);
+        localReg.addUserToRoom(pbkdf2User, "#general");
+        PresencePulseService pulseSvc = new PresencePulseService(localReg, null, null);
+        String goodMac = CryptoIntegrityService.computeHmacSha256(localSession.getSessionToken(), "10|" + pbkdf2User + "|#general|TYPING");
+        pulseSvc.handleIncomingPulse("PULSE|10|" + pbkdf2User + "|#general|TYPING|" + goodMac);
+        assertTrue("TYPING".equals(localSession.getPresenceStatus()), "Valid HMAC UDP pulse accepted");
+        pulseSvc.handleIncomingPulse("PULSE|99|" + pbkdf2User + "|#general|IDLE|" + "0".repeat(64));
+        assertTrue("TYPING".equals(localSession.getPresenceStatus()), "Forged HMAC UDP pulse rejected");
+
+        // 4. SSRF protection blocks loopback & link-local metadata endpoints
+        LinkPreview loopbackPreview = new com.studyhub.concurrent.LinkPreviewCallable("http://127.0.0.1:9000/").call();
+        assertTrue(!loopbackPreview.isSuccess() && loopbackPreview.getTitle().toLowerCase().contains("blocked"),
+            "SSRF guard blocks loopback URL");
+        LinkPreview metadataPreview = new com.studyhub.concurrent.LinkPreviewCallable("http://169.254.169.254/latest/meta-data").call();
+        assertTrue(!metadataPreview.isSuccess() && metadataPreview.getTitle().toLowerCase().contains("blocked"),
+            "SSRF guard blocks link-local metadata URL");
+
+        // 5. Auth rate limiting on isolated TlsAuthServer port
+        int isoPort;
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) {
+            isoPort = probe.getLocalPort();
+        }
+        com.studyhub.security.TlsAuthServer isoAuth = new com.studyhub.security.TlsAuthServer(isoPort, new com.studyhub.concurrent.SafeRoomRegistry(), null);
+        isoAuth.start();
+        try {
+            TlsAuthClient isoClient = new TlsAuthClient("127.0.0.1", isoPort, null);
+            for (int i = 0; i < 10; i++) {
+                isoClient.authenticate("student1", "wrong-" + i);
+            }
+            TlsAuthClient.AuthResult limited = isoClient.authenticate("student1", "pass123");
+            assertTrue(!limited.success && limited.errorMessage.toLowerCase().contains("too many"),
+                "TLS auth rate-limits after 10 failed attempts");
+        } finally {
+            isoAuth.stop();
+        }
     }
 
     /**

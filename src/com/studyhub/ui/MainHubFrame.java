@@ -1788,7 +1788,7 @@ public class MainHubFrame extends JFrame {
         long seq = pulseSeq.getAndIncrement();
         if (intentionalDisconnect || !connected) return;
         String room = currentRoom;
-        try { pulses.execute(() -> PresencePulseService.sendClientPulse(session.host, session.pulsePort, seq, session.username, room, status)); }
+        try { pulses.execute(() -> PresencePulseService.sendClientPulse(session.host, session.pulsePort, seq, session.username, room, status, session.sessionToken)); }
         catch (java.util.concurrent.RejectedExecutionException ignored) { return; }
 
         inspectorPanel.logEvent(new PacketLogEvent(
