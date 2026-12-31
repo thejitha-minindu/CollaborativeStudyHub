@@ -93,6 +93,12 @@ public class VerifyIntegrationTest {
             testFileDeletion();
             System.out.println("\n[PHASE 9] LAN routing, isolated client TLS, TOFU pinning, multi-user encryption, large frames...");
             testLanReliability();
+            System.out.println("\n[PHASE 10] Phase 1 security hardening (PBKDF2, auth tokens, HMAC pulses, SSRF, rate limit)...");
+            testPhase1SecurityHardening(uploadedFileName);
+            System.out.println("\n[PHASE 11] Phase 2 UX protocols (ROOM_ACTIVITY, LINK_PREVIEW, DM history, SET_TOPIC)...");
+            testPhase2Protocols();
+            System.out.println("\n[PHASE 12] Phase 3 collaboration (Timer, Polls, Checklist, Whiteboard, Change Password)...");
+            testPhase3Features();
 
             System.out.println("\n======================================================================");
             System.out.println("   >>> ALL 5 NETWORKING MODULE TESTS PASSED WITH 100% SUCCESS! <<<    ");
@@ -696,6 +702,185 @@ public class VerifyIntegrationTest {
         // ---- 10. Clean flush (same call the shutdown hook makes) ----------
         persistence.flush();
         assertTrue(true, "Persistence flush() completed with zero errors");
+    }
+
+    private static void testPhase1SecurityHardening(String existingFile) throws Exception {
+        // 1. New accounts use PBKDF2WithHmacSHA256
+        String pbkdf2User = "pbkdf2_" + System.currentTimeMillis();
+        TlsAuthClient authClient = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null);
+        TlsAuthClient.RegisterResult reg = authClient.register(pbkdf2User, "StrongPass!9", "PBKDF2 User");
+        assertTrue(reg.success, "Registered PBKDF2 test account");
+        DataPersistenceManager.UserRecord rec = DataPersistenceManager.getInstance().getUser(pbkdf2User);
+        assertTrue(rec != null && rec.getSalt().startsWith("pbkdf2$"), "Credential uses PBKDF2 salt format");
+        TlsAuthClient.AuthResult login = authClient.authenticate(pbkdf2User, "StrongPass!9");
+        assertTrue(login.success, "PBKDF2 account authenticates over TLS");
+
+        // 2. Unauthenticated upload / unknown-room upload / unauthenticated download rejected
+        File tmp = File.createTempFile("studyhub_sec_", ".txt");
+        tmp.deleteOnExit();
+        Files.writeString(tmp.toPath(), "security probe");
+        FileTransferClient badTokenClient = new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, "bad-token", null);
+        FileTransferClient.TransferResult unauthUp = badTokenClient.uploadFile("#general", tmp, false);
+        assertTrue(!unauthUp.success && unauthUp.message.toLowerCase().contains("auth"), "Unauthenticated upload rejected");
+
+        FileTransferClient validClient = new FileTransferClient(TEST_HOST, NetworkConfig.FILE_TRANSFER_PORT, login.sessionToken, null);
+        FileTransferClient.TransferResult badRoomUp = validClient.uploadFile("#does-not-exist", tmp, false);
+        assertTrue(!badRoomUp.success && badRoomUp.message.toLowerCase().contains("room"), "Upload to unknown room rejected");
+
+        File dlTarget = File.createTempFile("studyhub_sec_dl_", ".txt");
+        dlTarget.delete();
+        FileTransferClient.TransferResult unauthDl = badTokenClient.downloadToFile("#network-programming", existingFile, dlTarget, null);
+        assertTrue(!unauthDl.success && unauthDl.message.toLowerCase().contains("auth"), "Unauthenticated download rejected");
+
+        // 3. Forged HMAC UDP pulse rejected
+        com.studyhub.concurrent.SafeRoomRegistry localReg = new com.studyhub.concurrent.SafeRoomRegistry();
+        com.studyhub.concurrent.SafeRoomRegistry.UserSession localSession = localReg.createSession(pbkdf2User, login.aesKeyBase64);
+        localReg.addUserToRoom(pbkdf2User, "#general");
+        PresencePulseService pulseSvc = new PresencePulseService(localReg, null, null);
+        String goodMac = CryptoIntegrityService.computeHmacSha256(localSession.getSessionToken(), "10|" + pbkdf2User + "|#general|TYPING");
+        pulseSvc.handleIncomingPulse("PULSE|10|" + pbkdf2User + "|#general|TYPING|" + goodMac);
+        assertTrue("TYPING".equals(localSession.getPresenceStatus()), "Valid HMAC UDP pulse accepted");
+        pulseSvc.handleIncomingPulse("PULSE|99|" + pbkdf2User + "|#general|IDLE|" + "0".repeat(64));
+        assertTrue("TYPING".equals(localSession.getPresenceStatus()), "Forged HMAC UDP pulse rejected");
+
+        // 4. SSRF protection blocks loopback & link-local metadata endpoints
+        LinkPreview loopbackPreview = new com.studyhub.concurrent.LinkPreviewCallable("http://127.0.0.1:9000/").call();
+        assertTrue(!loopbackPreview.isSuccess() && loopbackPreview.getTitle().toLowerCase().contains("blocked"),
+            "SSRF guard blocks loopback URL");
+        LinkPreview metadataPreview = new com.studyhub.concurrent.LinkPreviewCallable("http://169.254.169.254/latest/meta-data").call();
+        assertTrue(!metadataPreview.isSuccess() && metadataPreview.getTitle().toLowerCase().contains("blocked"),
+            "SSRF guard blocks link-local metadata URL");
+
+        // 5. Auth rate limiting on isolated TlsAuthServer port
+        int isoPort;
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) {
+            isoPort = probe.getLocalPort();
+        }
+        com.studyhub.security.TlsAuthServer isoAuth = new com.studyhub.security.TlsAuthServer(isoPort, new com.studyhub.concurrent.SafeRoomRegistry(), null);
+        isoAuth.start();
+        try {
+            TlsAuthClient isoClient = new TlsAuthClient("127.0.0.1", isoPort, null);
+            for (int i = 0; i < 10; i++) {
+                isoClient.authenticate("student1", "wrong-" + i);
+            }
+            TlsAuthClient.AuthResult limited = isoClient.authenticate("student1", "pass123");
+            assertTrue(!limited.success && limited.errorMessage.toLowerCase().contains("too many"),
+                "TLS auth rate-limits after 10 failed attempts");
+        } finally {
+            isoAuth.stop();
+        }
+    }
+
+    private static void testPhase2Protocols() throws Exception {
+        TlsAuthClient authClient = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null);
+        TlsAuthClient.AuthResult s1 = authClient.authenticate("student1", "pass123");
+        TlsAuthClient.AuthResult s2 = authClient.authenticate("student2", "pass123");
+        TlsAuthClient.AuthResult mod = authClient.authenticate("admin", "admin123");
+        assertTrue(s1.success && s2.success && mod.success, "Signed in peers for Phase 2 protocol checks");
+
+        try (Peer p1 = new Peer(); Peer p2 = new Peer(); Peer pMod = new Peer()) {
+            p1.send("HELLO|" + s1.sessionToken + "|student1");
+            p2.send("HELLO|" + s2.sessionToken + "|student2");
+            pMod.send("HELLO|" + mod.sessionToken + "|admin");
+            p1.await(f -> f.startsWith("ROOM_LIST|"));
+            p2.await(f -> f.startsWith("ROOM_LIST|"));
+            pMod.await(f -> f.startsWith("ROOM_LIST|"));
+
+            // 1. ROOM_ACTIVITY notifies member in a different room
+            p1.send("JOIN|#algorithms");
+            p1.await(f -> f.startsWith("SYSTEM|Joined room #algorithms"));
+            p2.send("JOIN|#exam-prep");
+            p2.await(f -> f.startsWith("SYSTEM|Joined room #exam-prep"));
+            p1.send("MSG|#algorithms|PLAIN|Ping for unread badge|");
+            String activity = p2.await(f -> f.startsWith("ROOM_ACTIVITY|#algorithms|student1"));
+            assertTrue(activity != null, "ROOM_ACTIVITY delivered to member in another room");
+
+            // 2. CMD_LINK_PREVIEW emits LINK_CARD even for encrypted-mode clients
+            p1.send("LINK_PREVIEW|#algorithms|" + DataPersistenceManager.encodeField("http://127.0.0.1:9000/"));
+            String card = p1.await(f -> f.startsWith("LINK_CARD|#algorithms|"));
+            assertTrue(card != null && card.toLowerCase().contains("blocked"),
+                "CMD_LINK_PREVIEW produces LINK_CARD and respects SSRF guard");
+
+            // 3. Persistent 1:1 DM + DM_HISTORY replay
+            String dmBody = "Direct note " + System.nanoTime();
+            p1.send("DM|student2|PLAIN|" + dmBody);
+            assertTrue(p2.await(f -> f.startsWith("CHAT|DM:student1|student1|PLAIN|") && f.contains(dmBody)) != null,
+                "DM delivered to recipient under DM:<sender>");
+            assertTrue(p1.await(f -> f.startsWith("CHAT|DM:student2|student1|PLAIN|") && f.contains(dmBody)) != null,
+                "DM echoed to sender under DM:<recipient>");
+            p2.send("DM_HISTORY|student1");
+            String dmHist = p2.await(f -> f.startsWith("HISTORY_BATCH|DM:student1|") && f.contains(dmBody));
+            assertTrue(dmHist != null, "DM_HISTORY replays persisted 1:1 messages");
+
+            // 4. Moderator SET_TOPIC broadcasts ROOM_LIST update
+            String newTopic = "Graphs, Trees & DP " + System.currentTimeMillis();
+            pMod.send("SET_TOPIC|#algorithms|" + DataPersistenceManager.encodeField(newTopic));
+            String updatedList = p1.await(f -> f.startsWith("ROOM_LIST|") && f.contains(newTopic));
+            assertTrue(updatedList != null, "Moderator SET_TOPIC updates and broadcasts ROOM_LIST");
+        }
+    }
+
+    private static void testPhase3Features() throws Exception {
+        TlsAuthClient authClient = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null);
+        // Dedicated account for password rotation so seeded accounts stay untouched
+        String user = "p3user_" + System.currentTimeMillis();
+        assertTrue(authClient.register(user, "Initial1!", "Phase Three").success, "Registered Phase 3 test account");
+        TlsAuthClient.AuthResult a1 = authClient.authenticate(user, "Initial1!");
+        TlsAuthClient.AuthResult a2 = authClient.authenticate("student2", "pass123");
+        assertTrue(a1.success && a2.success, "Signed in two peers for Phase 3 checks");
+
+        try (Peer p1 = new Peer(); Peer p2 = new Peer()) {
+            p1.send("HELLO|" + a1.sessionToken + "|" + user);
+            p2.send("HELLO|" + a2.sessionToken + "|student2");
+            p1.await(f -> f.startsWith("TASK_LIST|#general|"));
+            p2.await(f -> f.startsWith("TASK_LIST|#general|"));
+
+            // 1. Synced timer
+            p1.send("TIMER|#general|START|1500|Focus");
+            String timerEvt = p2.await(f -> f.startsWith("TIMER_SYNC|#general|RUNNING|"));
+            assertTrue(timerEvt != null && timerEvt.endsWith("|Focus"), "TIMER START synced to room peer");
+
+            // 2. Live poll + vote
+            p1.send("POLL_CREATE|#general|" + DataPersistenceManager.encodeField("Best protocol for chat?") + "|0|TCP|UDP");
+            String pollCreated = p2.await(f -> f.startsWith("POLL_UPDATE|#general|") && f.contains("Best protocol"));
+            assertTrue(pollCreated != null, "POLL_CREATE broadcast to room peer");
+            String pollId = pollCreated.split("\\|", -1)[2];
+            p2.send("POLL_VOTE|#general|" + pollId + "|0");
+            String pollVoted = p1.await(f -> f.startsWith("POLL_UPDATE|#general|" + pollId + "|") && f.contains("TCP:1"));
+            assertTrue(pollVoted != null, "POLL_VOTE tallies update in real time");
+
+            // 3. Persistent checklist tasks
+            String taskText = "Review TCP congestion control " + System.currentTimeMillis();
+            p1.send("TASK_ADD|#general|" + DataPersistenceManager.encodeField(taskText));
+            String taskList = p2.await(f -> f.startsWith("TASK_LIST|#general|") && f.contains(taskText));
+            assertTrue(taskList != null, "TASK_ADD synced to room peer");
+            DataPersistenceManager.getInstance().flush();
+            DataPersistenceManager reloaded = DataPersistenceManager.forDirectory(Paths.get(NetworkConfig.DATA_DIR));
+            assertTrue(reloaded.getTasks("#general").stream().anyMatch(t -> taskText.equals(t.getText())),
+                "Checklist task persists across server restart");
+            String taskId = reloaded.getTasks("#general").stream()
+                .filter(t -> taskText.equals(t.getText())).findFirst().get().getTaskId();
+            p2.send("TASK_TOGGLE|#general|" + taskId);
+            assertTrue(p1.await(f -> f.startsWith("TASK_LIST|#general|") && f.contains("|1|")) != null,
+                "TASK_TOGGLE updates completion state");
+            p1.send("TASK_DELETE|#general|" + taskId);
+            assertTrue(p2.await(f -> f.startsWith("TASK_LIST|#general|") && !f.contains(taskText)) != null,
+                "TASK_DELETE removes task for room");
+
+            // 4. Whiteboard stroke & clear
+            p1.send("WB_STROKE|#general|#5865f2|4|10,10;50,50");
+            assertTrue(p2.await(f -> f.equals("WB_STROKE|#general|#5865f2|4|10,10;50,50")) != null,
+                "WB_STROKE broadcast to room peer");
+            p1.send("WB_CLEAR|#general");
+            assertTrue(p2.await(f -> f.equals("WB_CLEAR|#general")) != null,
+                "WB_CLEAR broadcast to room peer");
+        }
+
+        // 5. Password change over TLS
+        TlsAuthClient.RegisterResult changed = authClient.changePassword(user, "Initial1!", "Rotated9!");
+        assertTrue(changed.success, "CHANGE_PASS succeeded over TLS");
+        assertTrue(!authClient.authenticate(user, "Initial1!").success, "Old password rejected after rotation");
+        assertTrue(authClient.authenticate(user, "Rotated9!").success, "New password accepted after rotation");
     }
 
     /**

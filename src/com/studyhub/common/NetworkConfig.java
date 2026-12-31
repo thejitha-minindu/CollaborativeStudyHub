@@ -32,6 +32,8 @@ public final class NetworkConfig {
     public static final int HTTP_READ_TIMEOUT_MS = 3000;
     public static final int TCP_SOCKET_TIMEOUT_MS = 10000;
     public static final int FILE_TRANSFER_TIMEOUT_MS = 120000; // 120s idle read timeout for multi-GB transfers
+    public static final long MAX_FILE_SIZE_BYTES = 512L * 1024L * 1024L; // 512 MB upload limit
+    public static final long SESSION_IDLE_TIMEOUT_MS = 180_000L; // 3 minutes without pulse -> IDLE
 
     // Security & Keystore Constants
     public static final String KEYSTORE_PATH = "certs/studyhub_keystore.p12";

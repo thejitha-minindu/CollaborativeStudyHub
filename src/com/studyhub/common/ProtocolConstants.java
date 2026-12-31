@@ -39,6 +39,11 @@ public final class ProtocolConstants {
     public static final String RESP_REG_OK = "REG_OK";
     public static final String RESP_REG_FAIL = "REG_FAIL";
 
+    // Password change (Port 9443, same TLS session)
+    public static final String CMD_CHANGE_PASS = "CHANGE_PASS";
+    public static final String RESP_PASS_OK = "PASS_OK";
+    public static final String RESP_PASS_FAIL = "PASS_FAIL";
+
     // NIO Chat Commands (Port 9000)
     public static final String CMD_HELLO = "HELLO";
     public static final String CMD_JOIN = "JOIN";
@@ -52,6 +57,19 @@ public final class ProtocolConstants {
     public static final String CMD_DELETE_FILE = "DELETE_FILE";    // DELETE_FILE|<room>|<escaped filename> (uploader or moderator)
     public static final String CMD_PIN = "PIN";                    // PIN|<room>|<payload> (empty payload = unpin)
     public static final String CMD_SET_TOPIC = "SET_TOPIC";        // SET_TOPIC|<room>|<topic>
+    public static final String CMD_LINK_PREVIEW = "LINK_PREVIEW";  // LINK_PREVIEW|<room>|<url>
+    public static final String CMD_DM_HISTORY = "DM_HISTORY";      // DM_HISTORY|<peerUsername>
+
+    // Phase 3 collaborative study commands
+    public static final String CMD_TIMER = "TIMER";                // TIMER|<room>|<START|PAUSE|RESET>|<durationSec>|<label>
+    public static final String CMD_POLL_CREATE = "POLL_CREATE";    // POLL_CREATE|<room>|<question>|<correctIdx>|<opt1>|<opt2>...
+    public static final String CMD_POLL_VOTE = "POLL_VOTE";        // POLL_VOTE|<room>|<pollId>|<optIdx>
+    public static final String CMD_TASK_ADD = "TASK_ADD";          // TASK_ADD|<room>|<text>
+    public static final String CMD_TASK_TOGGLE = "TASK_TOGGLE";    // TASK_TOGGLE|<room>|<taskId>
+    public static final String CMD_TASK_DELETE = "TASK_DELETE";    // TASK_DELETE|<room>|<taskId>
+    public static final String CMD_WB_STROKE = "WB_STROKE";        // WB_STROKE|<room>|<colorHex>|<width>|<points>
+    public static final String CMD_WB_CLEAR = "WB_CLEAR";          // WB_CLEAR|<room>
+    public static final String CMD_WB_SYNC = "WB_SYNC";            // WB_SYNC|<room>
 
     // NIO Server Broadcast Types
     public static final String EVT_CHAT = "CHAT";
@@ -61,6 +79,14 @@ public final class ProtocolConstants {
     public static final String EVT_FILE_REMOVED = "FILE_REMOVED";   // FILE_REMOVED|<room>|<escaped filename>|<deletedBy>
     public static final String EVT_PRESENCE_UPDATE = "PRESENCE_UPDATE";
     public static final String EVT_SYSTEM = "SYSTEM";
+    public static final String EVT_ROOM_ACTIVITY = "ROOM_ACTIVITY"; // ROOM_ACTIVITY|<room>|<sender>
+
+    // Phase 3 collaborative study events
+    public static final String EVT_TIMER_SYNC = "TIMER_SYNC";       // TIMER_SYNC|<room>|<state>|<endEpochMs>|<remainingSec>|<label>
+    public static final String EVT_POLL_UPDATE = "POLL_UPDATE";     // POLL_UPDATE|<room>|<pollId>|<creator>|<question>|<correctIdx>|<optCount>|<opt:votes>...|<myVote>
+    public static final String EVT_TASK_LIST = "TASK_LIST";         // TASK_LIST|<room>|<count>|<taskEntry>...
+    public static final String EVT_WB_STROKE = "WB_STROKE";         // WB_WB_STROKE|<room>|<colorHex>|<width>|<points>
+    public static final String EVT_WB_CLEAR = "WB_CLEAR";           // WB_CLEAR|<room>
 
     // NIO Server Broadcast Types added for the persistent / collaborative upgrades
     public static final String EVT_HISTORY_BATCH = "HISTORY_BATCH"; // HISTORY_BATCH|<room>|<count>|<entry>|...

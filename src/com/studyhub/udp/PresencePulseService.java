@@ -5,6 +5,7 @@ import com.studyhub.common.PacketLogEvent;
 import com.studyhub.common.ProtocolConstants;
 import com.studyhub.concurrent.SafeRoomRegistry;
 import com.studyhub.nio.NioChatServer;
+import com.studyhub.security.CryptoIntegrityService;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -69,7 +70,7 @@ public class PresencePulseService {
                 packet.setLength(buffer.length);
                 serverSocket.receive(packet);
                 String raw = new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.UTF_8);
-                handleIncomingPulse(raw);
+                handleIncomingPulse(raw, packet.getAddress());
             } catch (Exception e) {
                 if (running) {
                     telemetrySink.accept(new PacketLogEvent(
@@ -84,8 +85,12 @@ public class PresencePulseService {
     }
 
     public void handleIncomingPulse(String raw) {
-        String[] parts = raw.split(ProtocolConstants.DELIMITER_REGEX);
-        // Format: PULSE|<seqNum>|<username>|<room>|<ONLINE|TYPING|IDLE>
+        handleIncomingPulse(raw, null);
+    }
+
+    public void handleIncomingPulse(String raw, InetAddress senderAddress) {
+        String[] parts = raw.split(ProtocolConstants.DELIMITER_REGEX, -1);
+        // Format: PULSE|<seqNum>|<username>|<room>|<ONLINE|TYPING|IDLE>[|<hmacSha256>]
         if (parts.length >= 5 && ProtocolConstants.UDP_PULSE_HEADER.equalsIgnoreCase(parts[0])) {
             try {
                 long seqNum = Long.parseLong(parts[1]);
@@ -95,6 +100,36 @@ public class PresencePulseService {
 
                 SafeRoomRegistry.UserSession session = registry.getSessionByUsername(username);
                 if (session == null || !session.getCurrentRoom().equalsIgnoreCase(room)) return;
+
+                boolean authenticated = false;
+                if (parts.length >= 6 && !parts[5].trim().isEmpty()) {
+                    String providedMac = parts[5].trim().toLowerCase();
+                    String signedPayload = seqNum + "|" + username + "|" + room + "|" + status;
+                    String expectedMac = CryptoIntegrityService.computeHmacSha256(session.getSessionToken(), signedPayload);
+                    if (!CryptoIntegrityService.constantTimeEquals(expectedMac, providedMac)) {
+                        telemetrySink.accept(new PacketLogEvent(
+                            PacketLogEvent.Module.UDP_BEACON,
+                            PacketLogEvent.Direction.RX,
+                            "REJECTED FORGED UDP PULSE",
+                            "User: " + username + " | HMAC mismatch -> Discarded!"
+                        ));
+                        return;
+                    }
+                    authenticated = true;
+                } else if (senderAddress != null) {
+                    InetAddress expectedAddr = session.getRemoteAddress();
+                    if (expectedAddr != null && !senderAddress.equals(expectedAddr)
+                        && !(senderAddress.isLoopbackAddress() && expectedAddr.isLoopbackAddress())) {
+                        telemetrySink.accept(new PacketLogEvent(
+                            PacketLogEvent.Module.UDP_BEACON,
+                            PacketLogEvent.Direction.RX,
+                            "REJECTED UNVERIFIED UDP PULSE",
+                            "User: " + username + " | Source IP mismatch (" + senderAddress.getHostAddress() + ")"
+                        ));
+                        return;
+                    }
+                }
+
                 String sequenceKey = session.getSessionToken();
                 lastSequenceByUser.keySet().removeIf(token -> registry.getSessionByToken(token) == null);
                 Long lastSeq = lastSequenceByUser.get(sequenceKey);
@@ -108,14 +143,21 @@ public class PresencePulseService {
                     ));
                     return;
                 }
+                if (!authenticated && lastSeq != null && seqNum - lastSeq > 1_000_000_000L) {
+                    telemetrySink.accept(new PacketLogEvent(
+                        PacketLogEvent.Module.UDP_BEACON,
+                        PacketLogEvent.Direction.RX,
+                        "DROPPED SUSPICIOUS UDP PULSE",
+                        "User: " + username + " | Unauthenticated sequence jump rejected"
+                    ));
+                    return;
+                }
 
                 // Monotonic progression: accept and update
                 lastSequenceByUser.put(sequenceKey, seqNum);
 
-                if (session != null) {
-                    session.setPresenceStatus(status);
-                    session.updatePulseTimestamp();
-                }
+                session.setPresenceStatus(status);
+                session.updatePulseTimestamp();
 
                 telemetrySink.accept(new PacketLogEvent(
                     PacketLogEvent.Module.UDP_BEACON,
@@ -133,17 +175,28 @@ public class PresencePulseService {
     }
 
     /**
-     * Static helper for client nodes to emit a UDP pulse datagram.
+     * Static helper for client nodes to emit an unauthenticated UDP pulse datagram (legacy/tests).
      */
     public static void sendClientPulse(String host, int port, long seqNum, String username, String room, String status) {
+        sendClientPulse(host, port, seqNum, username, room, status, null);
+    }
+
+    /**
+     * Static helper for client nodes to emit an HMAC-authenticated UDP pulse datagram.
+     */
+    public static void sendClientPulse(String host, int port, long seqNum, String username, String room,
+                                       String status, String sessionToken) {
         try (DatagramSocket socket = new DatagramSocket()) {
-            String payload = String.format("%s|%d|%s|%s|%s",
-                ProtocolConstants.UDP_PULSE_HEADER,
-                seqNum,
-                username,
-                room,
-                status
-            );
+            String payload;
+            if (sessionToken != null && !sessionToken.isEmpty()) {
+                String signed = seqNum + "|" + username + "|" + room + "|" + status;
+                String mac = CryptoIntegrityService.computeHmacSha256(sessionToken, signed);
+                payload = String.format("%s|%d|%s|%s|%s|%s",
+                    ProtocolConstants.UDP_PULSE_HEADER, seqNum, username, room, status, mac);
+            } else {
+                payload = String.format("%s|%d|%s|%s|%s",
+                    ProtocolConstants.UDP_PULSE_HEADER, seqNum, username, room, status);
+            }
             byte[] data = payload.getBytes(StandardCharsets.UTF_8);
             InetAddress addr = InetAddress.getByName(host);
             DatagramPacket packet = new DatagramPacket(data, data.length, addr, port);

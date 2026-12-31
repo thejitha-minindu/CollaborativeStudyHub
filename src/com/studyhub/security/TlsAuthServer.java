@@ -10,6 +10,9 @@ import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -30,10 +33,13 @@ public class TlsAuthServer {
 
     private static final Pattern USERNAME_PATTERN = Pattern.compile("^[A-Za-z0-9_.]{3,24}$");
     private static final Pattern SHA256_PATTERN = Pattern.compile("^[a-fA-F0-9]{64}$");
+    private static final int MAX_FAILED_AUTH_PER_WINDOW = 10;
+    private static final long RATE_LIMIT_WINDOW_MS = 60_000L;
 
     private final int port;
     private final SafeRoomRegistry registry;
     private final Consumer<PacketLogEvent> telemetrySink;
+    private final ConcurrentHashMap<String, Deque<Long>> failedAuthByIp = new ConcurrentHashMap<>();
     private volatile boolean running = false;
     private SSLServerSocket serverSocket;
     private ExecutorService clientWorkerPool;
@@ -131,11 +137,14 @@ public class TlsAuthServer {
             String line = reader.readLine();
             if (line == null) return;
 
+            String clientIp = socket.getInetAddress() != null ? socket.getInetAddress().getHostAddress() : "unknown";
             String[] parts = line.split(ProtocolConstants.DELIMITER_REGEX, -1);
             if (parts.length >= 3 && ProtocolConstants.CMD_REGISTER.equals(parts[0])) {
                 handleRegister(parts, writer);
             } else if (parts.length >= 3 && ProtocolConstants.CMD_AUTH.equals(parts[0])) {
-                handleAuth(parts, writer);
+                handleAuth(parts, clientIp, writer);
+            } else if (parts.length >= 4 && ProtocolConstants.CMD_CHANGE_PASS.equals(parts[0])) {
+                handleChangePassword(parts, clientIp, writer);
             } else {
                 writer.println(ProtocolConstants.RESP_AUTH_FAIL + ProtocolConstants.DELIMITER + "Bad protocol handshake");
             }
@@ -150,16 +159,57 @@ public class TlsAuthServer {
         }
     }
 
+    private boolean isRateLimited(String clientIp) {
+        Deque<Long> attempts = failedAuthByIp.get(clientIp);
+        if (attempts == null) return false;
+        long cutoff = System.currentTimeMillis() - RATE_LIMIT_WINDOW_MS;
+        synchronized (attempts) {
+            while (!attempts.isEmpty() && attempts.peekFirst() < cutoff) {
+                attempts.pollFirst();
+            }
+            return attempts.size() >= MAX_FAILED_AUTH_PER_WINDOW;
+        }
+    }
+
+    private void recordAuthFailure(String clientIp) {
+        Deque<Long> attempts = failedAuthByIp.computeIfAbsent(clientIp, k -> new ArrayDeque<>());
+        long now = System.currentTimeMillis();
+        long cutoff = now - RATE_LIMIT_WINDOW_MS;
+        synchronized (attempts) {
+            while (!attempts.isEmpty() && attempts.peekFirst() < cutoff) {
+                attempts.pollFirst();
+            }
+            attempts.addLast(now);
+        }
+    }
+
+    private void clearAuthFailures(String clientIp) {
+        failedAuthByIp.remove(clientIp);
+    }
+
     // ------------------------------------------------------------------
     // AUTH|<username>|<sha256Password>
     // ------------------------------------------------------------------
-    private void handleAuth(String[] parts, PrintWriter writer) throws Exception {
+    private void handleAuth(String[] parts, String clientIp, PrintWriter writer) throws Exception {
         String username = parts[1].trim();
         String sha256Password = parts[2].trim();
+
+        if (isRateLimited(clientIp)) {
+            writer.println(ProtocolConstants.RESP_AUTH_FAIL + ProtocolConstants.DELIMITER
+                + "Too many failed login attempts. Try again shortly.");
+            telemetrySink.accept(new PacketLogEvent(
+                PacketLogEvent.Module.TLS_SECURITY,
+                PacketLogEvent.Direction.TX,
+                "AUTH_RATE_LIMITED",
+                "IP: " + clientIp + " | User: " + username + " temporarily blocked"
+            ));
+            return;
+        }
 
         boolean valid = registry.validateCredentials(username, sha256Password);
 
         if (valid) {
+            clearAuthFailures(clientIp);
             String role = registry.getUserRole(username);
             String sessionKeyBase64 = KeystoreBootstrap.workspaceAesKey();
             SafeRoomRegistry.UserSession session = registry.createSession(username, sessionKeyBase64);
@@ -179,13 +229,50 @@ public class TlsAuthServer {
                 "User: " + username + " (" + role + ")"
             ));
         } else {
+            recordAuthFailure(clientIp);
             writer.println(ProtocolConstants.RESP_AUTH_FAIL + ProtocolConstants.DELIMITER + "Invalid credentials");
             telemetrySink.accept(new PacketLogEvent(
                 PacketLogEvent.Module.TLS_SECURITY,
                 PacketLogEvent.Direction.TX,
                 "AUTH_FAIL",
-                "User: " + username + " rejected"
+                "User: " + username + " rejected (" + clientIp + ")"
             ));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // CHANGE_PASS|<username>|<oldSha256>|<newSha256>
+    // ------------------------------------------------------------------
+    private void handleChangePassword(String[] parts, String clientIp, PrintWriter writer) {
+        String username = parts[1].trim();
+        String oldSha = parts[2].trim();
+        String newSha = parts[3].trim();
+
+        if (isRateLimited(clientIp)) {
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER
+                + "Too many attempts. Try again shortly.");
+            return;
+        }
+        if (!SHA256_PATTERN.matcher(newSha).matches()) {
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER + "Malformed password digest");
+            return;
+        }
+        if (!registry.validateCredentials(username, oldSha)) {
+            recordAuthFailure(clientIp);
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER + "Current password is incorrect");
+            return;
+        }
+        clearAuthFailures(clientIp);
+        if (registry.updatePassword(username, newSha)) {
+            writer.println(ProtocolConstants.RESP_PASS_OK + ProtocolConstants.DELIMITER + "Password updated");
+            telemetrySink.accept(new PacketLogEvent(
+                PacketLogEvent.Module.TLS_SECURITY,
+                PacketLogEvent.Direction.TX,
+                "PASS_OK Updated",
+                "User: " + username + " rotated PBKDF2 password"
+            ));
+        } else {
+            writer.println(ProtocolConstants.RESP_PASS_FAIL + ProtocolConstants.DELIMITER + "Account not found");
         }
     }
 

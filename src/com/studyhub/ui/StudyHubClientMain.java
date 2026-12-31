@@ -26,6 +26,14 @@ public class StudyHubClientMain {
 
     public static synchronized String hostedWorkspaceName() { return hostedName; }
 
+    public static synchronized void stopHostedWorkspace() {
+        if (embeddedServer != null) {
+            embeddedServer.stop();
+            embeddedServer = null;
+            hostedName = null;
+        }
+    }
+
 
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> {

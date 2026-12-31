@@ -171,12 +171,26 @@ public class FileTransferServer {
         long fileSize = Long.parseLong(parts[4]);
         String expectedSha256 = parts[5].trim().toLowerCase();
         boolean simulateTamper = Boolean.parseBoolean(parts[6]);
+        SafeRoomRegistry.UserSession session = registry.getSessionByToken(sessionToken);
+        if (session == null) {
+            writer.println(ProtocolConstants.RESP_UPLOAD_FAIL + ProtocolConstants.DELIMITER + "Authentication required");
+            telemetrySink.accept(new PacketLogEvent(PacketLogEvent.Module.TLS_SECURITY,
+                PacketLogEvent.Direction.INTERNAL, "UPLOAD Rejected", "Invalid or missing session token for " + originalFilename));
+            return;
+        }
+        if (!registry.getPersistence().hasRoom(room)) {
+            writer.println(ProtocolConstants.RESP_UPLOAD_FAIL + ProtocolConstants.DELIMITER + "Room does not exist");
+            return;
+        }
         if (fileSize < 0 || !expectedSha256.matches("[a-fA-F0-9]{64}")) {
             writer.println(ProtocolConstants.RESP_UPLOAD_FAIL + "|Invalid file size or digest"); return;
         }
+        if (fileSize > NetworkConfig.MAX_FILE_SIZE_BYTES) {
+            writer.println(ProtocolConstants.RESP_UPLOAD_FAIL + ProtocolConstants.DELIMITER + "File exceeds maximum size limit");
+            return;
+        }
 
-        SafeRoomRegistry.UserSession session = registry.getSessionByToken(sessionToken);
-        String uploader = (session != null) ? session.getUsername() : "Anonymous";
+        String uploader = session.getUsername();
 
         // Stage the temp file directly inside roomDir so Files.move is an instant same-volume rename
         File roomDir = new File(NetworkConfig.SHARED_STORAGE_DIR, sanitizeRoomDir(room));
@@ -259,11 +273,12 @@ public class FileTransferServer {
 
             writer.println(ProtocolConstants.RESP_UPLOAD_OK + ProtocolConstants.DELIMITER + actualSha256
                 + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(destFile.getName())
-                + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(timestamp));
+                + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(timestamp)
+                + ProtocolConstants.DELIMITER + DataPersistenceManager.encodeField(fileId));
 
             // Notify all clients in the room via NIO Chat Server (and journal the transcript)
             if (chatServer != null) {
-                chatServer.broadcastFileAdded(room, originalFilename, fileSize, uploader, actualSha256);
+                chatServer.broadcastFileAdded(room, record);
             }
 
             telemetrySink.accept(new PacketLogEvent(
@@ -283,6 +298,14 @@ public class FileTransferServer {
         // Format: DOWNLOAD|<sessionToken>|<room>|<filename>
         if (parts.length < 4) {
             writer.println(ProtocolConstants.RESP_DOWNLOAD_FAIL + ProtocolConstants.DELIMITER + "Invalid download header");
+            return;
+        }
+
+        String sessionToken = parts[1];
+        if (registry.getSessionByToken(sessionToken) == null) {
+            writer.println(ProtocolConstants.RESP_DOWNLOAD_FAIL + ProtocolConstants.DELIMITER + "Authentication required");
+            telemetrySink.accept(new PacketLogEvent(PacketLogEvent.Module.TLS_SECURITY,
+                PacketLogEvent.Direction.INTERNAL, "DOWNLOAD Rejected", "Invalid or missing session token"));
             return;
         }
 

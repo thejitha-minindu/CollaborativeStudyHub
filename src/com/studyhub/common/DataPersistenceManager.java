@@ -51,6 +51,7 @@ public final class DataPersistenceManager {
     public static final String USERS_DB_FILE = "users.db";
     public static final String ROOMS_DB_FILE = "rooms.db";
     public static final String VAULT_INDEX_FILE = "vault_index.db";
+    public static final String TASKS_DB_FILE = "tasks.db";
     public static final String HISTORY_FILE_PREFIX = "history_";
     public static final String HISTORY_FILE_SUFFIX = ".log";
     public static final int HISTORY_REPLAY_LIMIT = 50;
@@ -186,6 +187,42 @@ public final class DataPersistenceManager {
         }
     }
 
+    /** One shared study checklist item row of {@code tasks.db}. */
+    public static final class TaskRecord {
+        private final String room;
+        private final String taskId;
+        private boolean done;
+        private final String author;
+        private final String text;
+
+        public TaskRecord(String room, String taskId, boolean done, String author, String text) {
+            this.room = room != null ? room : "";
+            this.taskId = taskId != null ? taskId : "";
+            this.done = done;
+            this.author = author != null ? author : "";
+            this.text = text != null ? text : "";
+        }
+
+        public String getRoom() { return room; }
+        public String getTaskId() { return taskId; }
+        public boolean isDone() { return done; }
+        public void setDone(boolean done) { this.done = done; }
+        public String getAuthor() { return author; }
+        public String getText() { return text; }
+
+        public String toLine() {
+            return join(encodeField(room), encodeField(taskId), done ? "1" : "0",
+                encodeField(author), encodeField(text));
+        }
+
+        public static TaskRecord fromLine(String line) {
+            String[] f = split(line);
+            if (f.length < 5) return null;
+            return new TaskRecord(decodeField(f[0]), decodeField(f[1]), "1".equals(f[2]),
+                decodeField(f[3]), decodeField(f[4]));
+        }
+    }
+
     /** One append-only line of {@code history_<room>.log}. */
     public static final class HistoryEntry {
         private final String kind;       // MSG | LINK | FILE | SYSTEM
@@ -236,10 +273,12 @@ public final class DataPersistenceManager {
     private final Map<String, UserRecord> users = new LinkedHashMap<>();
     private final Map<String, RoomRecord> rooms = new LinkedHashMap<>();
     private final List<VaultEntry> vault = new ArrayList<>();
+    private final List<TaskRecord> tasks = new ArrayList<>();
     private final ConcurrentLinkedQueue<PendingHistory> historyQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean usersDirty = new AtomicBoolean(false);
     private final AtomicBoolean roomsDirty = new AtomicBoolean(false);
     private final AtomicBoolean vaultDirty = new AtomicBoolean(false);
+    private final AtomicBoolean tasksDirty = new AtomicBoolean(false);
     private final ScheduledExecutorService flusher;
     private volatile boolean initialized = false;
     private volatile boolean closed = false;
@@ -304,6 +343,7 @@ public final class DataPersistenceManager {
             touchFile(resolve(USERS_DB_FILE));
             touchFile(resolve(ROOMS_DB_FILE));
             touchFile(resolve(VAULT_INDEX_FILE));
+            touchFile(resolve(TASKS_DB_FILE));
             loadFromDisk();
             initialized = true;
             flusher.scheduleWithFixedDelay(new Runnable() {
@@ -362,6 +402,15 @@ public final class DataPersistenceManager {
                 VaultEntry entry = VaultEntry.fromLine(line);
                 if (entry != null) {
                     vault.add(entry);
+                }
+            }
+
+            tasks.clear();
+            for (String line : readLines(resolve(TASKS_DB_FILE))) {
+                if (line.trim().isEmpty()) continue;
+                TaskRecord record = TaskRecord.fromLine(line);
+                if (record != null && !record.getTaskId().isEmpty()) {
+                    tasks.add(record);
                 }
             }
         } finally {
@@ -434,11 +483,29 @@ public final class DataPersistenceManager {
             if (users.containsKey(key)) {
                 return false;
             }
-            String salt = generateSalt();
+            String salt = generatePbkdf2Salt();
             String credential = salt + ":" + hashCredential(salt, clientSha256);
             String resolvedRole = (role == null || role.isEmpty()) ? ProtocolConstants.ROLE_STUDENT : role;
             String resolvedName = (displayName == null || displayName.trim().isEmpty()) ? username.trim() : displayName.trim();
             users.put(key, new UserRecord(username.trim(), credential, resolvedRole, resolvedName));
+            usersDirty.set(true);
+            return true;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /** Replaces an existing account's password with a freshly salted PBKDF2 credential. */
+    public boolean updatePassword(String username, String newClientSha256) {
+        if (username == null || newClientSha256 == null || newClientSha256.isEmpty()) return false;
+        String key = username.trim().toLowerCase();
+        lock.writeLock().lock();
+        try {
+            UserRecord existing = users.get(key);
+            if (existing == null) return false;
+            String salt = generatePbkdf2Salt();
+            String credential = salt + ":" + hashCredential(salt, newClientSha256);
+            users.put(key, new UserRecord(existing.getUsername(), credential, existing.getRole(), existing.getDisplayName()));
             usersDirty.set(true);
             return true;
         } finally {
@@ -472,15 +539,34 @@ public final class DataPersistenceManager {
         }
     }
 
+    private static final int PBKDF2_ITERATIONS = 65_536;
+    private static final String PBKDF2_PREFIX = "pbkdf2$";
+
     public static String generateSalt() {
         byte[] bytes = new byte[16];
         SECURE_RANDOM.nextBytes(bytes);
         return CryptoIntegrityService.bytesToHex(bytes);
     }
 
-    /** Salted digest: {@code sha256(salt + ":" + sha256(password))}. */
+    public static String generatePbkdf2Salt() {
+        return PBKDF2_PREFIX + PBKDF2_ITERATIONS + "$" + generateSalt();
+    }
+
+    /**
+     * Salted credential digest. New accounts use {@code pbkdf2$<iter>$<saltHex>} with
+     * {@code PBKDF2WithHmacSHA256}; legacy accounts keep {@code sha256(salt + ":" + clientSha256)}.
+     */
     public static String hashCredential(String salt, String clientSha256) {
-        return CryptoIntegrityService.computeSha256(salt + ":" + (clientSha256 == null ? "" : clientSha256));
+        String input = clientSha256 == null ? "" : clientSha256;
+        if (salt != null && salt.startsWith(PBKDF2_PREFIX)) {
+            String[] parts = salt.split("\\$", 3);
+            if (parts.length == 3) {
+                int iterations = Integer.parseInt(parts[1]);
+                byte[] rawSalt = CryptoIntegrityService.hexToBytes(parts[2]);
+                return CryptoIntegrityService.derivePbkdf2(input, rawSalt, iterations);
+            }
+        }
+        return CryptoIntegrityService.computeSha256((salt == null ? "" : salt) + ":" + input);
     }
 
     // ------------------------------------------------------------------
@@ -623,16 +709,83 @@ public final class DataPersistenceManager {
         }
     }
 
-    /** Resolves the physical filename to stream back for a given room + user-facing name. */
-    public VaultEntry findVaultEntry(String room, String originalFilename) {
-        if (originalFilename == null) return null;
-        for (VaultEntry entry : getVaultEntries(room)) {
-            if (entry.getOriginalFilename().equalsIgnoreCase(originalFilename)
-                || entry.getStoredFilename().equalsIgnoreCase(originalFilename)) {
-                return entry;
-            }
+    /** Resolves the physical filename to stream back for a given room + fileId/storedName/originalName. */
+    public VaultEntry findVaultEntry(String room, String identifier) {
+        if (identifier == null || identifier.isEmpty()) return null;
+        List<VaultEntry> entries = getVaultEntries(room);
+        for (VaultEntry entry : entries) {
+            if (identifier.equals(entry.getFileId())) return entry;
+        }
+        for (VaultEntry entry : entries) {
+            if (entry.getStoredFilename().equalsIgnoreCase(identifier)) return entry;
+        }
+        for (VaultEntry entry : entries) {
+            if (entry.getOriginalFilename().equalsIgnoreCase(identifier)) return entry;
         }
         return null;
+    }
+
+    // ------------------------------------------------------------------
+    // Shared study checklist tasks (data/tasks.db)
+    // ------------------------------------------------------------------
+
+    public List<TaskRecord> getTasks(String room) {
+        lock.readLock().lock();
+        try {
+            List<TaskRecord> out = new ArrayList<>();
+            for (TaskRecord t : tasks) {
+                if (room == null || room.equalsIgnoreCase(t.getRoom())) {
+                    out.add(t);
+                }
+            }
+            return out;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    public TaskRecord addTask(String room, String author, String text) {
+        if (room == null || text == null || text.trim().isEmpty()) return null;
+        TaskRecord created = new TaskRecord(room.trim(),
+            java.util.UUID.randomUUID().toString().substring(0, 8),
+            false, author == null ? "" : author.trim(), text.trim());
+        lock.writeLock().lock();
+        try {
+            tasks.add(created);
+            tasksDirty.set(true);
+            return created;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public boolean toggleTask(String room, String taskId) {
+        if (taskId == null) return false;
+        lock.writeLock().lock();
+        try {
+            for (TaskRecord t : tasks) {
+                if (t.getRoom().equalsIgnoreCase(room) && t.getTaskId().equals(taskId)) {
+                    t.setDone(!t.isDone());
+                    tasksDirty.set(true);
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public boolean deleteTask(String room, String taskId) {
+        if (taskId == null) return false;
+        lock.writeLock().lock();
+        try {
+            boolean removed = tasks.removeIf(t -> t.getRoom().equalsIgnoreCase(room) && t.getTaskId().equals(taskId));
+            if (removed) tasksDirty.set(true);
+            return removed;
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -686,6 +839,13 @@ public final class DataPersistenceManager {
         }
     }
 
+    /** Canonical room key for a 1:1 direct message conversation (order-independent). */
+    public static String dmRoomKey(String userA, String userB) {
+        String a = userA == null ? "" : userA.trim().toLowerCase(java.util.Locale.ROOT);
+        String b = userB == null ? "" : userB.trim().toLowerCase(java.util.Locale.ROOT);
+        return a.compareTo(b) <= 0 ? "DM:" + a + ":" + b : "DM:" + b + ":" + a;
+    }
+
     public Path historyFile(String room) {
         return resolve(HISTORY_FILE_PREFIX + sanitizeForFileName(room) + HISTORY_FILE_SUFFIX);
     }
@@ -697,14 +857,17 @@ public final class DataPersistenceManager {
     /** Forces every pending write (history appends + dirty indexes) onto disk. */
     public void flush() {
         flushHistory();
-        if (usersDirty.compareAndSet(true, false)) {
-            writeUsers();
+        if (usersDirty.compareAndSet(true, false) && !writeUsers()) {
+            usersDirty.set(true);
         }
-        if (roomsDirty.compareAndSet(true, false)) {
-            writeRooms();
+        if (roomsDirty.compareAndSet(true, false) && !writeRooms()) {
+            roomsDirty.set(true);
         }
-        if (vaultDirty.compareAndSet(true, false)) {
-            writeVault();
+        if (vaultDirty.compareAndSet(true, false) && !writeVault()) {
+            vaultDirty.set(true);
+        }
+        if (tasksDirty.compareAndSet(true, false) && !writeTasks()) {
+            tasksDirty.set(true);
         }
     }
 
@@ -727,28 +890,36 @@ public final class DataPersistenceManager {
         }
     }
 
-    private void writeUsers() {
+    private boolean writeUsers() {
         List<String> lines = new ArrayList<>();
         for (UserRecord record : getUsers()) {
             lines.add(record.toLine());
         }
-        atomicWrite(resolve(USERS_DB_FILE), lines);
+        return atomicWrite(resolve(USERS_DB_FILE), lines);
     }
 
-    private void writeRooms() {
+    private boolean writeRooms() {
         List<String> lines = new ArrayList<>();
         for (RoomRecord record : getRooms()) {
             lines.add(record.toLine());
         }
-        atomicWrite(resolve(ROOMS_DB_FILE), lines);
+        return atomicWrite(resolve(ROOMS_DB_FILE), lines);
     }
 
-    private void writeVault() {
+    private boolean writeVault() {
         List<String> lines = new ArrayList<>();
         for (VaultEntry entry : getVaultEntries()) {
             lines.add(entry.toLine());
         }
-        atomicWrite(resolve(VAULT_INDEX_FILE), lines);
+        return atomicWrite(resolve(VAULT_INDEX_FILE), lines);
+    }
+
+    private boolean writeTasks() {
+        List<String> lines = new ArrayList<>();
+        for (TaskRecord record : getTasks(null)) {
+            lines.add(record.toLine());
+        }
+        return atomicWrite(resolve(TASKS_DB_FILE), lines);
     }
 
     /** Flushes everything and stops the background flusher (invoked from the shutdown hook). */
@@ -829,12 +1000,7 @@ public final class DataPersistenceManager {
     }
 
     private static boolean constantTimeEquals(String a, String b) {
-        if (a == null || b == null || a.length() != b.length()) return false;
-        int diff = 0;
-        for (int i = 0; i < a.length(); i++) {
-            diff |= a.charAt(i) ^ b.charAt(i);
-        }
-        return diff == 0;
+        return CryptoIntegrityService.constantTimeEquals(a, b);
     }
 
     // ------------------------------------------------------------------
@@ -875,7 +1041,7 @@ public final class DataPersistenceManager {
         }
     }
 
-    private void atomicWrite(Path target, List<String> lines) {
+    private boolean atomicWrite(Path target, List<String> lines) {
         Path temp = target.resolveSibling(target.getFileName() + TMP_SUFFIX);
         try {
             if (Files.notExists(dataDir)) {
@@ -892,8 +1058,10 @@ public final class DataPersistenceManager {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            return true;
         } catch (IOException e) {
             System.err.println("[PERSISTENCE] Failed to write " + target + ": " + e.getMessage());
+            return false;
         }
     }
 }
