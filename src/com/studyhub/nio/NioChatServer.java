@@ -414,6 +414,9 @@ public class NioChatServer {
                     // Append-only transcript on disk (survives restarts)
                     persistence.appendMessage(room, sender, role, encFlag, content, replyRef, time);
 
+                    // Notify authenticated users sitting in other rooms so unread badges light up
+                    notifyOtherRooms(room, sender);
+
                     // If PLAIN text and contains URL, asynchronously trigger LinkPreviewCallable
                     if (ProtocolConstants.ENC_PLAIN.equalsIgnoreCase(encFlag)) {
                         Matcher matcher = URL_PATTERN.matcher(content);
@@ -421,6 +424,25 @@ public class NioChatServer {
                             submitLinkPreviewTask(room, matcher.group(), sender, role, encFlag, time);
                         }
                     }
+                }
+                break;
+
+            case ProtocolConstants.CMD_LINK_PREVIEW:
+                if (parts.length >= 3 && ctx.isAuthenticated()) {
+                    String room = parts[1].trim();
+                    String url = DataPersistenceManager.decodeField(parts[2].trim());
+                    if (requireExistingRoom(ctx, room) && URL_PATTERN.matcher(url).matches()) {
+                        submitLinkPreviewTask(room, url, ctx.getUsername(), ctx.getRole(),
+                            ProtocolConstants.ENC_PLAIN, LocalTime.now().format(TIME_FMT));
+                    }
+                }
+                break;
+
+            case ProtocolConstants.CMD_DM_HISTORY:
+                if (parts.length >= 2 && ctx.isAuthenticated()) {
+                    String peer = parts[1].trim();
+                    String dmKey = DataPersistenceManager.dmRoomKey(ctx.getUsername(), peer);
+                    sendHistoryBatch(ctx, dmKey, "DM:" + peer);
                 }
                 break;
 
@@ -474,19 +496,30 @@ public class NioChatServer {
                     String encFlag = parts[2].trim();
                     String content = joinRange(parts, 3, parts.length);
                     String time = LocalTime.now().format(TIME_FMT);
+                    String sender = ctx.getUsername();
+
+                    String dmKey = DataPersistenceManager.dmRoomKey(sender, targetUser);
+                    persistence.appendMessage(dmKey, sender, ctx.getRole(), encFlag, content, "", time);
 
                     ClientChannelContext targetCtx = contextsByUsername.get(targetUser.toLowerCase());
-                    if (targetCtx != null) {
-                        String dmPayload = ProtocolConstants.EVT_CHAT + ProtocolConstants.DELIMITER +
-                            "DM:" + ctx.getUsername() + ProtocolConstants.DELIMITER +
-                            ctx.getUsername() + ProtocolConstants.DELIMITER +
+                    String toSender = ProtocolConstants.EVT_CHAT + ProtocolConstants.DELIMITER +
+                        "DM:" + targetUser + ProtocolConstants.DELIMITER +
+                        sender + ProtocolConstants.DELIMITER +
+                        encFlag + ProtocolConstants.DELIMITER +
+                        content + ProtocolConstants.DELIMITER +
+                        time + ProtocolConstants.DELIMITER + "";
+                    sendDirectMessage(ctx, toSender);
+                    if (targetCtx != null && targetCtx != ctx) {
+                        String toTarget = ProtocolConstants.EVT_CHAT + ProtocolConstants.DELIMITER +
+                            "DM:" + sender + ProtocolConstants.DELIMITER +
+                            sender + ProtocolConstants.DELIMITER +
                             encFlag + ProtocolConstants.DELIMITER +
                             content + ProtocolConstants.DELIMITER +
                             time + ProtocolConstants.DELIMITER + "";
-                        sendDirectMessage(targetCtx, dmPayload);
-                        sendDirectMessage(ctx, dmPayload);
-                    } else {
-                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER + "User " + targetUser + " is offline.");
+                        sendDirectMessage(targetCtx, toTarget);
+                    } else if (targetCtx == null) {
+                        sendDirectMessage(ctx, ProtocolConstants.EVT_SYSTEM + ProtocolConstants.DELIMITER
+                            + targetUser + " is offline — message saved to DM history.");
                     }
                 }
                 break;
@@ -534,12 +567,16 @@ public class NioChatServer {
      * Each entry is an escaped {@code kind|timestamp|sender|role|encFlag|payload|replyRef} line.
      */
     public void sendHistoryBatch(ClientChannelContext ctx, String room) {
+        sendHistoryBatch(ctx, room, room);
+    }
+
+    public void sendHistoryBatch(ClientChannelContext ctx, String storageKey, String wireRoomName) {
         List<DataPersistenceManager.HistoryEntry> entries =
-            persistence.getRecentHistory(room, NetworkConfig.HISTORY_REPLAY_LIMIT);
+            persistence.getRecentHistory(storageKey, NetworkConfig.HISTORY_REPLAY_LIMIT);
 
         StringBuilder sb = new StringBuilder();
         sb.append(ProtocolConstants.EVT_HISTORY_BATCH)
-            .append(ProtocolConstants.DELIMITER).append(room)
+            .append(ProtocolConstants.DELIMITER).append(wireRoomName)
             .append(ProtocolConstants.DELIMITER).append(entries.size());
         for (DataPersistenceManager.HistoryEntry entry : entries) {
             // A history line has its own pipe-delimited fields. Escape the whole record
@@ -553,7 +590,7 @@ public class NioChatServer {
                 PacketLogEvent.Module.NIO_SELECTOR,
                 PacketLogEvent.Direction.TX,
                 "HISTORY_BATCH Replayed",
-                "Room: " + room + " | Replayed " + entries.size() + " persisted messages to "
+                "Room: " + wireRoomName + " | Replayed " + entries.size() + " persisted messages to "
                     + (ctx.getUsername() != null ? ctx.getUsername() : "client")
             ));
         }
@@ -608,6 +645,17 @@ public class NioChatServer {
         ByteBuffer buffer = framer.frameMessage(payload);
         for (ClientChannelContext ctx : allContexts) {
             if (ctx.isAuthenticated() && room.equalsIgnoreCase(ctx.getCurrentRoom())) {
+                enqueueBuffer(ctx, buffer.duplicate());
+            }
+        }
+    }
+
+    public void notifyOtherRooms(String room, String sender) {
+        String payload = ProtocolConstants.EVT_ROOM_ACTIVITY + ProtocolConstants.DELIMITER + room
+            + ProtocolConstants.DELIMITER + sender;
+        ByteBuffer buffer = framer.frameMessage(payload);
+        for (ClientChannelContext ctx : allContexts) {
+            if (ctx.isAuthenticated() && !room.equalsIgnoreCase(ctx.getCurrentRoom())) {
                 enqueueBuffer(ctx, buffer.duplicate());
             }
         }
@@ -686,6 +734,7 @@ public class NioChatServer {
             DataPersistenceManager.encodeField(record.getStoredFilename()) + ProtocolConstants.DELIMITER +
             DataPersistenceManager.encodeField(record.getFileId());
         broadcastToRoom(room, payload);
+        notifyOtherRooms(room, record.getUploader());
 
         // Journal the file card with the room transcript so it replays for late joiners.
         persistence.appendHistory(room, new DataPersistenceManager.HistoryEntry(

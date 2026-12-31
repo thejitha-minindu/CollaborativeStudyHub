@@ -52,6 +52,8 @@ public final class ProtocolConstants {
     public static final String CMD_DELETE_FILE = "DELETE_FILE";    // DELETE_FILE|<room>|<escaped filename> (uploader or moderator)
     public static final String CMD_PIN = "PIN";                    // PIN|<room>|<payload> (empty payload = unpin)
     public static final String CMD_SET_TOPIC = "SET_TOPIC";        // SET_TOPIC|<room>|<topic>
+    public static final String CMD_LINK_PREVIEW = "LINK_PREVIEW";  // LINK_PREVIEW|<room>|<url>
+    public static final String CMD_DM_HISTORY = "DM_HISTORY";      // DM_HISTORY|<peerUsername>
 
     // NIO Server Broadcast Types
     public static final String EVT_CHAT = "CHAT";
@@ -61,6 +63,7 @@ public final class ProtocolConstants {
     public static final String EVT_FILE_REMOVED = "FILE_REMOVED";   // FILE_REMOVED|<room>|<escaped filename>|<deletedBy>
     public static final String EVT_PRESENCE_UPDATE = "PRESENCE_UPDATE";
     public static final String EVT_SYSTEM = "SYSTEM";
+    public static final String EVT_ROOM_ACTIVITY = "ROOM_ACTIVITY"; // ROOM_ACTIVITY|<room>|<sender>
 
     // NIO Server Broadcast Types added for the persistent / collaborative upgrades
     public static final String EVT_HISTORY_BATCH = "HISTORY_BATCH"; // HISTORY_BATCH|<room>|<count>|<entry>|...

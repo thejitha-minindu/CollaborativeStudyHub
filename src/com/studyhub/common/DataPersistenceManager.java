@@ -727,6 +727,13 @@ public final class DataPersistenceManager {
         }
     }
 
+    /** Canonical room key for a 1:1 direct message conversation (order-independent). */
+    public static String dmRoomKey(String userA, String userB) {
+        String a = userA == null ? "" : userA.trim().toLowerCase(java.util.Locale.ROOT);
+        String b = userB == null ? "" : userB.trim().toLowerCase(java.util.Locale.ROOT);
+        return a.compareTo(b) <= 0 ? "DM:" + a + ":" + b : "DM:" + b + ":" + a;
+    }
+
     public Path historyFile(String room) {
         return resolve(HISTORY_FILE_PREFIX + sanitizeForFileName(room) + HISTORY_FILE_SUFFIX);
     }

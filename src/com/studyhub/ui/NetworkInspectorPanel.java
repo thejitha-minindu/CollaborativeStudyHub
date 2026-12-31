@@ -69,8 +69,38 @@ public class NetworkInspectorPanel extends JPanel {
         hintLbl.setFont(ThemeColors.FONT_MUTED);
         hintLbl.setForeground(ThemeColors.TEXT_MUTED);
 
+        javax.swing.JButton clearBtn = new javax.swing.JButton("Clear");
+        clearBtn.setFont(ThemeColors.FONT_MUTED);
+        clearBtn.setForeground(ThemeColors.TEXT_MUTED);
+        clearBtn.setContentAreaFilled(false);
+        clearBtn.setBorder(BorderFactory.createEmptyBorder(2, 8, 2, 8));
+        clearBtn.setFocusPainted(false);
+        clearBtn.setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+        clearBtn.addActionListener(e -> {
+            nioLogArea.setText("");
+            fileLogArea.setText("");
+            tlsLogArea.setText("");
+            udpLogArea.setText("");
+            httpLogArea.setText("");
+        });
+
+        javax.swing.JButton exportBtn = new javax.swing.JButton("Export");
+        exportBtn.setFont(ThemeColors.FONT_MUTED);
+        exportBtn.setForeground(ThemeColors.TEXT_MUTED);
+        exportBtn.setContentAreaFilled(false);
+        exportBtn.setBorder(BorderFactory.createEmptyBorder(2, 8, 2, 8));
+        exportBtn.setFocusPainted(false);
+        exportBtn.setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+        exportBtn.addActionListener(e -> exportLogs());
+
+        JPanel rightBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        rightBar.setOpaque(false);
+        rightBar.add(clearBtn);
+        rightBar.add(exportBtn);
+        rightBar.add(hintLbl);
+
         titleBar.add(titleLbl, BorderLayout.WEST);
-        titleBar.add(hintLbl, BorderLayout.EAST);
+        titleBar.add(rightBar, BorderLayout.EAST);
 
         // Modern Tabbed Pane
         JTabbedPane tabbedPane = new JTabbedPane();
@@ -187,6 +217,24 @@ public class NetworkInspectorPanel extends JPanel {
                 subject, cipherSuite, protocol, fingerprint));
             tlsLogArea.setCaretPosition(tlsLogArea.getDocument().getLength());
         });
+    }
+
+    private void exportLogs() {
+        javax.swing.JFileChooser chooser = new javax.swing.JFileChooser();
+        chooser.setSelectedFile(new java.io.File("studyhub-diagnostics.log"));
+        if (chooser.showSaveDialog(this) != javax.swing.JFileChooser.APPROVE_OPTION) return;
+        try {
+            String content = "=== 1. NIO Selector (9000) ===\n" + nioLogArea.getText()
+                + "\n=== 2. TCP FileChannel (9005) ===\n" + fileLogArea.getText()
+                + "\n=== 3. TLS & Crypto (9443) ===\n" + tlsLogArea.getText()
+                + "\n=== 4. UDP Beacons & Pulse (9876/9877) ===\n" + udpLogArea.getText()
+                + "\n=== 5. ThreadPool & HTTP ===\n" + httpLogArea.getText();
+            java.nio.file.Files.writeString(chooser.getSelectedFile().toPath(), content,
+                java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            javax.swing.JOptionPane.showMessageDialog(this, "Export failed: " + ex.getMessage(),
+                "Export Error", javax.swing.JOptionPane.ERROR_MESSAGE);
+        }
     }
 
     private static class CustomTabbedPaneUI extends BasicTabbedPaneUI {

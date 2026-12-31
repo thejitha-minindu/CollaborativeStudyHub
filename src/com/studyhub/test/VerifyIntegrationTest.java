@@ -95,6 +95,8 @@ public class VerifyIntegrationTest {
             testLanReliability();
             System.out.println("\n[PHASE 10] Phase 1 security hardening (PBKDF2, auth tokens, HMAC pulses, SSRF, rate limit)...");
             testPhase1SecurityHardening(uploadedFileName);
+            System.out.println("\n[PHASE 11] Phase 2 UX protocols (ROOM_ACTIVITY, LINK_PREVIEW, DM history, SET_TOPIC)...");
+            testPhase2Protocols();
 
             System.out.println("\n======================================================================");
             System.out.println("   >>> ALL 5 NETWORKING MODULE TESTS PASSED WITH 100% SUCCESS! <<<    ");
@@ -764,6 +766,55 @@ public class VerifyIntegrationTest {
                 "TLS auth rate-limits after 10 failed attempts");
         } finally {
             isoAuth.stop();
+        }
+    }
+
+    private static void testPhase2Protocols() throws Exception {
+        TlsAuthClient authClient = new TlsAuthClient(TEST_HOST, NetworkConfig.TLS_AUTH_PORT, null);
+        TlsAuthClient.AuthResult s1 = authClient.authenticate("student1", "pass123");
+        TlsAuthClient.AuthResult s2 = authClient.authenticate("student2", "pass123");
+        TlsAuthClient.AuthResult mod = authClient.authenticate("admin", "admin123");
+        assertTrue(s1.success && s2.success && mod.success, "Signed in peers for Phase 2 protocol checks");
+
+        try (Peer p1 = new Peer(); Peer p2 = new Peer(); Peer pMod = new Peer()) {
+            p1.send("HELLO|" + s1.sessionToken + "|student1");
+            p2.send("HELLO|" + s2.sessionToken + "|student2");
+            pMod.send("HELLO|" + mod.sessionToken + "|admin");
+            p1.await(f -> f.startsWith("ROOM_LIST|"));
+            p2.await(f -> f.startsWith("ROOM_LIST|"));
+            pMod.await(f -> f.startsWith("ROOM_LIST|"));
+
+            // 1. ROOM_ACTIVITY notifies member in a different room
+            p1.send("JOIN|#algorithms");
+            p1.await(f -> f.startsWith("SYSTEM|Joined room #algorithms"));
+            p2.send("JOIN|#exam-prep");
+            p2.await(f -> f.startsWith("SYSTEM|Joined room #exam-prep"));
+            p1.send("MSG|#algorithms|PLAIN|Ping for unread badge|");
+            String activity = p2.await(f -> f.startsWith("ROOM_ACTIVITY|#algorithms|student1"));
+            assertTrue(activity != null, "ROOM_ACTIVITY delivered to member in another room");
+
+            // 2. CMD_LINK_PREVIEW emits LINK_CARD even for encrypted-mode clients
+            p1.send("LINK_PREVIEW|#algorithms|" + DataPersistenceManager.encodeField("http://127.0.0.1:9000/"));
+            String card = p1.await(f -> f.startsWith("LINK_CARD|#algorithms|"));
+            assertTrue(card != null && card.toLowerCase().contains("blocked"),
+                "CMD_LINK_PREVIEW produces LINK_CARD and respects SSRF guard");
+
+            // 3. Persistent 1:1 DM + DM_HISTORY replay
+            String dmBody = "Direct note " + System.nanoTime();
+            p1.send("DM|student2|PLAIN|" + dmBody);
+            assertTrue(p2.await(f -> f.startsWith("CHAT|DM:student1|student1|PLAIN|") && f.contains(dmBody)) != null,
+                "DM delivered to recipient under DM:<sender>");
+            assertTrue(p1.await(f -> f.startsWith("CHAT|DM:student2|student1|PLAIN|") && f.contains(dmBody)) != null,
+                "DM echoed to sender under DM:<recipient>");
+            p2.send("DM_HISTORY|student1");
+            String dmHist = p2.await(f -> f.startsWith("HISTORY_BATCH|DM:student1|") && f.contains(dmBody));
+            assertTrue(dmHist != null, "DM_HISTORY replays persisted 1:1 messages");
+
+            // 4. Moderator SET_TOPIC broadcasts ROOM_LIST update
+            String newTopic = "Graphs, Trees & DP " + System.currentTimeMillis();
+            pMod.send("SET_TOPIC|#algorithms|" + DataPersistenceManager.encodeField(newTopic));
+            String updatedList = p1.await(f -> f.startsWith("ROOM_LIST|") && f.contains(newTopic));
+            assertTrue(updatedList != null, "Moderator SET_TOPIC updates and broadcasts ROOM_LIST");
         }
     }
 
